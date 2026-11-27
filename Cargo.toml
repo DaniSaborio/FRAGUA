@@ -1,0 +1,48 @@
+[package]
+name = "fragua"
+version = "0.1.0"
+edition = "2024"
+description = "Fragua — Editor de código nativo acelerado por GPU (winit + wgpu + glyphon) con terminal PTY integrada, pantalla de bienvenida y cero caché en disco"
+authors = ["Fragua Contributors"]
+
+[dependencies]
+# Fase 1: Ventana nativa, GPU y renderizado de fuentes
+winit = "0.30"
+wgpu = "30.0"
+glyphon = "0.12"
+pollster = "0.4"
+
+# Fase 2: Buffer de texto (rope) y portapapeles
+ropey = "1.6"
+arboard = { version = "3.7", default-features = false }
+
+# Fase 3: Structs seguros para shaders WGSL
+bytemuck = { version = "1.25", features = ["derive"] }
+
+# Fase 4: Sintaxis al vuelo (tree-sitter) y buscador fuzzy efímero (ignore + nucleo)
+tree-sitter = "0.27"
+tree-sitter-highlight = "0.27"
+tree-sitter-rust = "0.24"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-php = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-bash = "0.25"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-css = "0.25"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+
+# Fase 5: Terminal PTY nativa integrada (Linux openpty/posix_openpt + TIOCSWINSZ)
+libc = "0.2"
+
+# Fase 6: Cliente LSP nativo (JSON-RPC 2.0 sobre stdio para Rust, Bash, TS/JS y PHP)
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
