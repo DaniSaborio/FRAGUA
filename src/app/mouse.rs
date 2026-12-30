@@ -38,7 +38,6 @@ pub enum HoverTarget {
     BtnDiagPrev,
     BtnDiagNext,
     ErrorBanner,
-    QuickCmd(usize),
     SidebarRow(usize),
     // Modal Gestor de Servidores LSP
     LspModalRescan,
@@ -188,11 +187,6 @@ impl App {
         if let Some(banner) = layout.error_banner {
             if banner.contains(px, py) {
                 return HoverTarget::ErrorBanner;
-            }
-        }
-        for (i, rect) in layout.quick_cmd_buttons.iter().enumerate() {
-            if rect.contains(px, py) {
-                return HoverTarget::QuickCmd(i);
             }
         }
         if let Some(files_rect) = layout.sidebar_files {
@@ -515,7 +509,7 @@ impl App {
             return true;
         }
 
-        // 4. Panel derecho: Terminal PTY y Comandos rápidos
+        // 4. Panel derecho: Terminal PTY
         if layout.btn_clear_term.contains(px, py) {
             self.editor.search.close();
             self.terminal.clear_view_and_prompt();
@@ -530,16 +524,6 @@ impl App {
                 if !self.terminal.alive {
                     self.terminal.restart();
                 }
-                self.update_title();
-                return true;
-            }
-        }
-        for (i, rect) in layout.quick_cmd_buttons.iter().enumerate() {
-            if rect.contains(px, py) {
-                self.editor.search.close();
-                let cmd = self.terminal.quick_commands[i].command.clone();
-                self.terminal.run_command(&cmd);
-                self.focus = FocusTarget::Terminal;
                 self.update_title();
                 return true;
             }

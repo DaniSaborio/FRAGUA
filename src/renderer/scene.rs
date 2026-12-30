@@ -5,7 +5,7 @@
 //! - [`push_top_search_bar`]: Barra superior dedicada únicamente al buscador `Ctrl+F`.
 //! - [`push_sidebar`]: Panel izquierdo de archivos y tarjeta de resumen.
 //! - [`push_code_editor`]: Área central de edición, selección, coincidencias y cursor.
-//! - [`push_terminal_wing`]: Terminal PTY derecha y cuadrícula de comandos rápidos.
+//! - [`push_terminal_wing`]: Terminal PTY derecha a altura completa.
 //! - [`push_bottom_bar`]: Barra inferior con toda la información y botones de control.
 //! - [`push_finder_overlay`]: Modal flotante `Ctrl+P`.
 
@@ -20,7 +20,7 @@ use crate::lsp::{
 use crate::renderer::rects::RectRenderer;
 use crate::renderer::text::TextLayer;
 use crate::renderer::text::helpers::visual_col_for_char_col;
-use crate::terminal::{QuickAccent, TerminalState, resolve_cell_colors};
+use crate::terminal::{TerminalState, resolve_cell_colors};
 use crate::ui::layout::{FINDER_HEADER_H, LSP_MODAL_HEADER_H, SIDEBAR_HEADER_H, TERM_HEADER_H};
 use crate::ui::{EditorLayout, Rect, Rgba8, Theme};
 use crate::workspace::{FuzzyFinder, WorkspaceExplorer};
@@ -708,7 +708,7 @@ fn push_code_editor(
     }
 }
 
-/// 4. Panel lateral derecho: terminal PTY y cuadrícula de comandos rápidos.
+/// 4. Panel lateral derecho: terminal PTY a altura completa.
 #[allow(clippy::too_many_arguments)]
 fn push_terminal_wing(
     rects: &mut RectRenderer,
@@ -853,48 +853,6 @@ fn push_terminal_wing(
                 theme.accent_purple.with_alpha(200),
                 true,
                 layout.terminal_scrollbar.w * 0.5,
-            );
-        }
-    }
-
-    // Tarjeta de comandos rápidos (cuadrícula 2x2)
-    if let Some(q_card) = layout.quick_cmds_card {
-        rects.push_card(q_card, theme.bg_surface, theme.border, bw, 0.0);
-        for (i, btn_rect) in layout.quick_cmd_buttons.iter().enumerate() {
-            if btn_rect.w <= 0.0 {
-                continue;
-            }
-            let hovered = allow_hover && btn_rect.contains(hx, hy);
-            let accent = match terminal.quick_commands[i].accent {
-                QuickAccent::Orange => theme.accent_orange,
-                QuickAccent::Cyan => theme.accent_cyan,
-                QuickAccent::Yellow => theme.accent_yellow,
-                QuickAccent::Green => theme.accent_green,
-            };
-            rects.push_card(
-                *btn_rect,
-                if hovered {
-                    theme.bg_panel_hover
-                } else {
-                    theme.bg_panel
-                },
-                if hovered {
-                    accent.with_alpha(190)
-                } else {
-                    theme.border
-                },
-                bw,
-                pill_r,
-            );
-            rects.push_rect(
-                Rect::new(
-                    btn_rect.x + 2.0 * scale,
-                    btn_rect.y + 4.0 * scale,
-                    (2.5 * scale).max(2.0),
-                    (btn_rect.h - 8.0 * scale).max(4.0),
-                ),
-                accent,
-                1.5 * scale,
             );
         }
     }

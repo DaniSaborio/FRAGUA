@@ -2,7 +2,7 @@
 //!
 //! Refleja la distribución de [`EditorLayout`]:
 //! - Arriba: exclusivamente el buscador `Ctrl+F` (`↑`, `↓`, `×`).
-//! - Centro: explorador lateral, resumen, código con `tree-sitter`, terminal y comandos rápidos.
+//! - Centro: explorador lateral, resumen, código con `tree-sitter` y terminal PTY.
 //! - Abajo: toda la información de estado y botones (`Inicio`, foco, archivo, `Abrir`,
 //!   `Guardar`, coordenadas, `Archivos`, `Terminal`, `↺`).
 
@@ -24,7 +24,7 @@ use crate::renderer::text::helpers::{
 };
 use crate::renderer::text::{TextLayer, scaled_metrics};
 use crate::syntax::{Language, SyntaxEngine};
-use crate::terminal::{QuickAccent, TerminalState, resolve_cell_colors};
+use crate::terminal::{TerminalState, resolve_cell_colors};
 use crate::ui::layout::{FINDER_HEADER_H, LSP_MODAL_HEADER_H, SIDEBAR_HEADER_H, TERM_HEADER_H};
 use crate::ui::{EditorLayout, Rect, Rgba8, Theme};
 use crate::workspace::{FuzzyFinder, WorkspaceExplorer};
@@ -81,7 +81,7 @@ impl TextLayer {
         let error_banner_text_w =
             self.shape_error_banner(layout, theme, editor, &base_attrs, &bold_attrs);
 
-        // ─── 4. Panel Derecho (Terminal PTY + Comandos Rápidos) ──────────────
+        // ─── 4. Panel Derecho (Terminal PTY) ─────────────────────────────────
         self.shape_terminal(layout, theme, focus, terminal, &base_attrs, &bold_attrs);
 
         // ─── 5. Barra Inferior (Información + Botones de Control) ────────────
@@ -260,7 +260,7 @@ impl TextLayer {
             }
         }
 
-        // Panel derecho (Terminal + Comandos rápidos)
+        // Panel derecho (Terminal PTY)
         if let Some(t_card) = layout.terminal_card {
             let term_head_h = (TERM_HEADER_H * scale).round();
             let t_head_y = t_card.y + ((term_head_h - sm_h) * 0.5).max(4.0 * scale);
@@ -296,32 +296,6 @@ impl TextLayer {
                 default_color: theme.text_code.to_glyphon(),
                 custom_glyphs: &[],
             });
-        }
-
-        if let Some(q_card) = layout.quick_cmds_card {
-            base_areas.push(TextArea {
-                buffer: &self.quick_header_buf,
-                left: q_card.x + 12.0 * scale,
-                top: q_card.y + 7.0 * scale,
-                scale: 1.0,
-                bounds: rect_bounds(q_card),
-                default_color: theme.text_secondary.to_glyphon(),
-                custom_glyphs: &[],
-            });
-            for (i, rect) in layout.quick_cmd_buttons.iter().enumerate() {
-                if rect.w > 0.0 {
-                    let ly = rect.y + ((rect.h - sm_h) * 0.5).max(0.0);
-                    base_areas.push(TextArea {
-                        buffer: &self.quick_btn_bufs[i],
-                        left: rect.x + 10.0 * scale,
-                        top: ly,
-                        scale: 1.0,
-                        bounds: rect_bounds(*rect),
-                        default_color: theme.text_primary.to_glyphon(),
-                        custom_glyphs: &[],
-                    });
-                }
-            }
         }
 
         // Barra inferior: tarjeta izquierda ([Inicio] + foco), central (archivo + btns), derecha (coords + toggles)
@@ -1273,45 +1247,6 @@ impl TextLayer {
                 .set_rich_text(term_rich, base_attrs, Shaping::Advanced, None);
             self.term_buf
                 .shape_until_scroll(&mut self.font_system, false);
-        }
-
-        if let Some(q_card) = layout.quick_cmds_card {
-            self.quick_header_buf
-                .set_size(Some(q_card.w - 20.0 * scale), Some(24.0 * scale));
-            self.quick_header_buf.set_text(
-                "COMANDOS RÁPIDOS",
-                &bold_attrs.clone().color(theme.text_secondary.to_glyphon()),
-                Shaping::Advanced,
-                None,
-            );
-            self.quick_header_buf
-                .shape_until_scroll(&mut self.font_system, false);
-
-            for (i, qcmd) in terminal.quick_commands.iter().enumerate() {
-                let rect = layout.quick_cmd_buttons[i];
-                let col = match qcmd.accent {
-                    QuickAccent::Orange => theme.accent_orange,
-                    QuickAccent::Cyan => theme.accent_cyan,
-                    QuickAccent::Yellow => theme.accent_yellow,
-                    QuickAccent::Green => theme.accent_green,
-                };
-                self.quick_btn_bufs[i]
-                    .set_size(Some((rect.w - 12.0 * scale).max(20.0)), Some(rect.h));
-                self.quick_btn_bufs[i].set_rich_text(
-                    [
-                        ("❯ ", bold_attrs.clone().color(col.to_glyphon())),
-                        (
-                            qcmd.label.as_str(),
-                            base_attrs.clone().color(theme.text_primary.to_glyphon()),
-                        ),
-                    ],
-                    base_attrs,
-                    Shaping::Advanced,
-                    None,
-                );
-                self.quick_btn_bufs[i]
-                    .shape_until_scroll(&mut self.font_system, false);
-            }
         }
     }
 

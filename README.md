@@ -20,8 +20,7 @@ Al ejecutar `fragua` sin argumentos se abre la pantalla de bienvenida centrada:
   - Editor respaldado por `ropey::Rope`, *viewport culling* estricto, números de línea, selección GPU, resaltado de coincidencias y sintaxis al vuelo con `tree-sitter-highlight`.
   - **Error Advice en vivo**: detección instantánea de errores de sintaxis (`tree-sitter` en memoria para los 11 lenguajes, incluso sin servidor LSP instalado) combinada con diagnósticos LSP, subrayados, marcadores en gutter, texto inline al final de línea (*Error Lens*) y banner contextual de consejos con navegación `↑`/`↓` (`F8` / `Shift+F8`).
 - **Panel derecho (opcional, `Ctrl+Shift+T`)**:
-  - **Terminal**: PTY Linux nativo (`posix_openpt` + `TIOCSWINSZ`), colores ANSI 16/256/Truecolor, pantalla alterna (`?1049h`), UTF-8 en streaming, scrollback de 2000 líneas y botón `[Limpiar]`.
-  - **Comandos rápidos**: cuadrícula 2×2 adaptada al tipo de proyecto (`cargo check`, `cargo test`, `npm test`, `git status`, `ls -la`, etc.).
+  - **Terminal a altura completa**: PTY Linux nativo (`posix_openpt` + `TIOCSWINSZ`), colores ANSI 16/256/Truecolor, pantalla alterna (`?1049h`), UTF-8 en streaming, scrollback de 2000 líneas, logotipo de arranque **ForgeSH** y botón `[Limpiar]`.
 - **Barra inferior** (concentra toda la información de estado y controles):
   - Izquierda: botón `[Inicio]` + indicador clicable de foco (`● Editor` ↔ `❯ Terminal`).
   - Centro: nombre de archivo, estado (`● Modificado` / `● Guardado`), lenguaje, ruta/avisos y botones `[LSP]`, `[Abrir]` y `[Guardar]`.
@@ -61,23 +60,62 @@ src/
 │   ├── client.rs              # Detección de binarios y transporte JSON-RPC 2.0 sobre stdio
 │   └── protocol.rs            # Framing `Content-Length`, URIs `file://`, UTF-16 y parsers LSP
 ├── terminal/
-│   ├── mod.rs                 # `TerminalState`, rejilla, scrollback, comandos rápidos y teclado
+│   ├── mod.rs                 # `TerminalState`: rejilla, scrollback, teclado y ciclo del shell
 │   ├── ansi.rs                # Parser VT100/ANSI (CSI, OSC, SGR, UTF-8) y paleta ANSI
+│   ├── banner.rs              # Logotipo pixel art de arranque ForgeSH
 │   └── pty.rs                 # Subsistema POSIX PTY nativo Linux (`posix_openpt`, `TIOCSWINSZ`)
 └── renderer/
-    ├── mod.rs                 # Dispositivo WGPU, superficie y render pass principal
+    ├── mod.rs                 # Dispositivo WGPU (Vulkan + WGSL), superficie y render pass principal
     ├── rects.rs               # Pipeline instanciado de tarjetas rectangulares (bordes rectos 90°) y gradientes
     ├── rect.wgsl              # Shader instanciado de rectángulos rectos y bordes hairline
-    ├── scene.rs               # Geometría GPU de la vista del editor
+    ├── scene.rs               # Geometría GPU de la vista del editor (paneles, botones, cursores, modales)
     ├── welcome_scene.rs       # Geometría GPU de la pantalla de bienvenida
     └── text/
-        ├── mod.rs             # `TextLayer`: fuentes, atlas, métricas DPI y renderizado `glyphon`
-        ├── editor_ui.rs       # Preparación de textos de la vista del editor
-        ├── welcome_ui.rs      # Preparación de textos de la pantalla de bienvenida
-        └── helpers.rs         # Expansión de tabs, columnas visuales y utilidades de texto
+        ├── mod.rs             # `TextLayer`: fuentes embebidas, atlas, métricas DPI y renderizado `glyphon`
+        ├── editor_ui.rs       # Preparación y posicionamiento de textos de la vista del editor
+        ├── welcome_ui.rs      # Preparación y posicionamiento de textos de la pantalla de bienvenida
+        └── helpers.rs         # Fuentes embebidas (`CozetteVector`), tabs, columnas visuales y utilidades
 ```
 
-## Uso
+### Guía rápida: ¿qué archivo editar según lo que quieras cambiar?
+
+| Si quieres modificar… | Dónde está exactamente |
+| :--- | :--- |
+| **Colores, paleta, tamaños de fuente o bordes** | `src/ui/theme.rs` y `src/ui/color.rs` |
+| **Posición o tamaño de paneles, barras o modales** | `src/ui/layout.rs` (`compute_editor_layout` / `compute_welcome_layout`) |
+| **Cómo se dibujan cajas, bordes, cursores o barras** | `src/renderer/scene.rs` (editor), `src/renderer/welcome_scene.rs` (inicio), `src/renderer/rect.wgsl` |
+| **Qué textos/etiquetas aparecen en la UI** | `src/renderer/text/editor_ui.rs` (editor), `src/renderer/text/welcome_ui.rs` (inicio), `src/renderer/text/mod.rs` (buffers) |
+| **Fuentes embebidas o fallback tipográfico** | `src/renderer/text/helpers.rs` y `assets/fonts/` |
+| **Clics, hover, selección o rueda del ratón** | `src/app/mouse.rs` (`HoverTarget`, `compute_editor_hover`, `handle_mouse_press`) |
+| **Atajos de teclado y foco** | `src/input/editor.rs` (editor/terminal), `src/input/welcome.rs` (inicio), `src/input/mod.rs` |
+| **Ciclo de eventos, título de ventana o cambio de pantalla** | `src/app/mod.rs` y `src/app/welcome.rs` |
+| **Edición de texto, cursor, selección, Undo/Redo o `Ctrl+F`** | `src/editor/mod.rs`, `src/editor/history.rs`, `src/editor/search.rs` |
+| **Árbol de archivos o buscador fuzzy `Ctrl+P`** | `src/workspace/explorer.rs`, `src/workspace/finder.rs` |
+| **Resaltado sintáctico o Error Advice sin LSP** | `src/syntax.rs` y `src/diagnostics.rs` |
+| **Servidores LSP, autocompletado, hover o modal `Ctrl+L`** | `src/lsp/mod.rs`, `src/lsp/client.rs`, `src/lsp/protocol.rs`, `src/lsp/manager_ui.rs` |
+| **Terminal PTY, secuencias ANSI o banner de inicio** | `src/terminal/mod.rs`, `src/terminal/pty.rs`, `src/terminal/ansi.rs`, `src/terminal/banner.rs` |
+| **Dependencias, backends GPU o perfil de tamaño release** | `Cargo.toml` |
+
+## Descarga e Instalación (`v1.0.0`)
+
+Puedes descargar el binario nativo precompilado para **Linux `x86_64`** (sin dependencias de runtime extra, solo driver GPU Vulkan) desde la sección de Releases del repositorio:
+
+- **Última versión:** [GitHub Releases (`v1.0.0`)](https://github.com/DaniSaborio/FRAGUA/releases/latest)
+
+```bash
+# Descargar y extraer la release v1.0.0 (Linux x86_64)
+curl -LO https://github.com/DaniSaborio/FRAGUA/releases/download/v1.0.0/fragua-v1.0.0-linux-x86_64.tar.xz
+tar -xf fragua-v1.0.0-linux-x86_64.tar.xz
+cd fragua-v1.0.0-linux-x86_64
+./fragua
+
+# (Opcional) Instalarlo en tu PATH local
+install -Dm755 fragua ~/.local/bin/fragua
+```
+
+> También se incluyen archivos `.tar.gz` y `SHA256SUMS.txt` para verificar la integridad de la descarga.
+
+## Uso (compilando desde fuente)
 
 ```bash
 # Compilar en modo release

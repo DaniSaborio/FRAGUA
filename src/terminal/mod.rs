@@ -1,9 +1,10 @@
 //! Terminal PTY integrada en memoria (`terminal`).
 //!
-//! Organizada en tres subcomponentes claros:
-//! - [`TerminalState`] (este archivo): rejilla visible, scrollback (2000 líneas),
-//!   comandos rápidos contextuales ([`QuickCommand`]) y traducción de teclado.
+//! Organizada en cuatro subcomponentes claros:
+//! - [`TerminalState`] (este archivo): rejilla visible, scrollback (2000 líneas) y
+//!   traducción de teclado.
 //! - [`ansi`]: Emulador VT100/ANSI (colores 16/256/Truecolor, CSI, OSC, pantalla alterna).
+//! - [`banner`]: Logotipo pixel art de arranque (**ForgeSH**).
 //! - [`pty`]: Creación del pseudo-terminal POSIX en Linux y lectura asíncrona.
 
 pub mod ansi;
@@ -25,122 +26,6 @@ use crate::ui::Rgba8;
 pub use ansi::resolve_cell_colors;
 
 pub(crate) const MAX_SCROLLBACK: usize = 2000;
-
-/// Comando rápido de un clic mostrado debajo de la terminal integrada.
-#[derive(Debug, Clone)]
-pub struct QuickCommand {
-    pub label: String,
-    pub command: String,
-    pub accent: QuickAccent,
-}
-
-/// Color de acento visual para cada botón de comando rápido.
-#[derive(Debug, Clone, Copy)]
-pub enum QuickAccent {
-    Orange,
-    Cyan,
-    Yellow,
-    Green,
-}
-
-impl QuickCommand {
-    /// Elige 4 comandos útiles según el tipo de proyecto detectado en `root`.
-    pub fn for_workspace(root: &Path) -> [QuickCommand; 4] {
-        if root.join("Cargo.toml").exists() {
-            [
-                QuickCommand {
-                    label: "cargo check".into(),
-                    command: "cargo check".into(),
-                    accent: QuickAccent::Orange,
-                },
-                QuickCommand {
-                    label: "cargo test".into(),
-                    command: "cargo test".into(),
-                    accent: QuickAccent::Green,
-                },
-                QuickCommand {
-                    label: "git status".into(),
-                    command: "git status -sb".into(),
-                    accent: QuickAccent::Cyan,
-                },
-                QuickCommand {
-                    label: "ls -la".into(),
-                    command: "ls -la".into(),
-                    accent: QuickAccent::Yellow,
-                },
-            ]
-        } else if root.join("package.json").exists() {
-            [
-                QuickCommand {
-                    label: "npm test".into(),
-                    command: "npm test".into(),
-                    accent: QuickAccent::Green,
-                },
-                QuickCommand {
-                    label: "git status".into(),
-                    command: "git status -sb".into(),
-                    accent: QuickAccent::Cyan,
-                },
-                QuickCommand {
-                    label: "ls -la".into(),
-                    command: "ls -la".into(),
-                    accent: QuickAccent::Yellow,
-                },
-                QuickCommand {
-                    label: "pwd".into(),
-                    command: "pwd".into(),
-                    accent: QuickAccent::Orange,
-                },
-            ]
-        } else if root.join("composer.json").exists() {
-            [
-                QuickCommand {
-                    label: "composer test".into(),
-                    command: "composer test".into(),
-                    accent: QuickAccent::Green,
-                },
-                QuickCommand {
-                    label: "php -v".into(),
-                    command: "php -v".into(),
-                    accent: QuickAccent::Orange,
-                },
-                QuickCommand {
-                    label: "git status".into(),
-                    command: "git status -sb".into(),
-                    accent: QuickAccent::Cyan,
-                },
-                QuickCommand {
-                    label: "ls -la".into(),
-                    command: "ls -la".into(),
-                    accent: QuickAccent::Yellow,
-                },
-            ]
-        } else {
-            [
-                QuickCommand {
-                    label: "git status".into(),
-                    command: "git status -sb".into(),
-                    accent: QuickAccent::Cyan,
-                },
-                QuickCommand {
-                    label: "ls -la".into(),
-                    command: "ls -la".into(),
-                    accent: QuickAccent::Orange,
-                },
-                QuickCommand {
-                    label: "pwd".into(),
-                    command: "pwd".into(),
-                    accent: QuickAccent::Yellow,
-                },
-                QuickCommand {
-                    label: "uname -sr".into(),
-                    command: "uname -sr".into(),
-                    accent: QuickAccent::Green,
-                },
-            ]
-        }
-    }
-}
 
 /// Celda individual en la cuadrícula de la terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,7 +81,6 @@ pub struct TerminalState {
     pub shell_label: String,
     pub title: Option<String>,
     pub alive: bool,
-    pub quick_commands: [QuickCommand; 4],
 
     workspace_root: PathBuf,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -246,7 +130,6 @@ impl TerminalState {
             .and_then(|s| s.to_str())
             .unwrap_or("sh")
             .to_ascii_uppercase();
-        let quick_commands = QuickCommand::for_workspace(&workspace_root);
 
         let mut term = Self {
             cols,
@@ -258,7 +141,6 @@ impl TerminalState {
             shell_label,
             title: None,
             alive: false,
-            quick_commands,
             workspace_root,
             wake: Arc::new(wake),
             pty: None,
@@ -293,10 +175,9 @@ impl TerminalState {
         }
     }
 
-    /// Cambia el directorio del proyecto, actualiza los comandos rápidos y reinicia el shell ahí.
+    /// Cambia el directorio del proyecto y reinicia el shell ahí.
     pub fn open_workspace(&mut self, root: PathBuf) {
         self.workspace_root = root;
-        self.quick_commands = QuickCommand::for_workspace(&self.workspace_root);
         self.restart();
     }
 
@@ -659,7 +540,6 @@ mod tests {
             shell_label: "TEST".into(),
             title: None,
             alive: false,
-            quick_commands: QuickCommand::for_workspace(Path::new(".")),
             workspace_root: PathBuf::from("."),
             wake: Arc::new(|| {}),
             pty: None,

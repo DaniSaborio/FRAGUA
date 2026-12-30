@@ -3,7 +3,7 @@
 //! - [`EditorLayout`]: Distribución principal del editor:
 //!   - **Barra superior**: exclusivamente el buscador de código (`Ctrl+F`) con botones `↑`, `↓` y `×`.
 //!   - **Cuerpo central**: explorador de archivos (izquierda), editor de código (centro)
-//!     y terminal PTY + comandos rápidos (derecha).
+//!     y terminal PTY a altura completa (derecha).
 //!   - **Barra inferior**: concentra toda la información de estado y botones de acción
 //!     (`[Inicio]`, foco, archivo actual, `[Abrir]`, `[Guardar]`, coordenadas,
 //!     `[Archivos]`, `[Terminal]` y `[↺]`).
@@ -51,13 +51,11 @@ pub struct EditorLayout {
     pub btn_diag_prev: Rect,
     pub btn_diag_next: Rect,
 
-    // ── Panel derecho: Terminal integrada + Comandos rápidos ────────────────
+    // ── Panel derecho: Terminal integrada a altura completa ─────────────────
     pub terminal_card: Option<Rect>,
     pub terminal_area: Rect,
     pub terminal_scrollbar: Rect,
     pub btn_clear_term: Rect,
-    pub quick_cmds_card: Option<Rect>,
-    pub quick_cmd_buttons: [Rect; 4],
 
     // ── Barra inferior: Información y controles del editor ──────────────────
     /// Tarjeta izquierda: botón `[Inicio]` + indicador clicable de foco (`Editor` / `Terminal`).
@@ -339,97 +337,47 @@ pub fn compute_editor_layout(
             (None, Rect::default(), Rect::default(), None, pad)
         };
 
-    // Panel derecho: Terminal PTY + Comandos rápidos 2x2
-    let (
-        terminal_card,
-        terminal_area,
-        terminal_scrollbar,
-        btn_clear_term,
-        quick_cmds_card,
-        quick_cmd_buttons,
-        editor_right,
-    ) = if terminal_enabled {
-        let term_x = pad + inner_w - actual_term_w;
-        let quick_h = (104.0 * scale).round().min(body_h * 0.24);
-        let show_quick = body_h >= 240.0 * scale;
-        let term_h = if show_quick {
-            (body_h - quick_h - gap).max(80.0)
+    // Panel derecho: Terminal PTY a altura completa
+    let (terminal_card, terminal_area, terminal_scrollbar, btn_clear_term, editor_right) =
+        if terminal_enabled {
+            let term_x = pad + inner_w - actual_term_w;
+            let t_card = Rect::new(term_x, body_y, actual_term_w, body_h);
+            let t_header_h = (TERM_HEADER_H * scale).round();
+            let t_pad_x = (10.0 * scale).round();
+            let t_pad_y = (6.0 * scale).round();
+            let t_sb_w = (6.0 * scale).round();
+
+            let t_sb = Rect::new(
+                t_card.right() - t_sb_w - (6.0 * scale).round(),
+                t_card.y + t_header_h + (6.0 * scale).round(),
+                t_sb_w,
+                (t_card.h - t_header_h - 14.0 * scale).max(20.0),
+            );
+            let t_area = Rect::new(
+                t_card.x + t_pad_x,
+                t_card.y + t_header_h + t_pad_y,
+                (t_sb.x - (t_card.x + t_pad_x) - 6.0 * scale).max(60.0),
+                (t_card.h - t_header_h - t_pad_y * 2.0).max(24.0),
+            );
+            let clr_w = (76.0 * scale).round();
+            let clr_h = (24.0 * scale).round();
+            let clr_btn = Rect::new(
+                t_card.right() - clr_w - 10.0 * scale,
+                t_card.y + ((t_header_h - clr_h) * 0.5).round(),
+                clr_w,
+                clr_h,
+            );
+
+            (Some(t_card), t_area, t_sb, clr_btn, term_x - gap)
         } else {
-            body_h
+            (
+                None,
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                pad + inner_w,
+            )
         };
-
-        let t_card = Rect::new(term_x, body_y, actual_term_w, term_h);
-        let t_header_h = (TERM_HEADER_H * scale).round();
-        let t_pad_x = (10.0 * scale).round();
-        let t_pad_y = (6.0 * scale).round();
-        let t_sb_w = (6.0 * scale).round();
-
-        let t_sb = Rect::new(
-            t_card.right() - t_sb_w - (6.0 * scale).round(),
-            t_card.y + t_header_h + (6.0 * scale).round(),
-            t_sb_w,
-            (t_card.h - t_header_h - 14.0 * scale).max(20.0),
-        );
-        let t_area = Rect::new(
-            t_card.x + t_pad_x,
-            t_card.y + t_header_h + t_pad_y,
-            (t_sb.x - (t_card.x + t_pad_x) - 6.0 * scale).max(60.0),
-            (t_card.h - t_header_h - t_pad_y * 2.0).max(24.0),
-        );
-        let clr_w = (76.0 * scale).round();
-        let clr_h = (24.0 * scale).round();
-        let clr_btn = Rect::new(
-            t_card.right() - clr_w - 10.0 * scale,
-            t_card.y + ((t_header_h - clr_h) * 0.5).round(),
-            clr_w,
-            clr_h,
-        );
-
-        let (quick_opt, quick_btns) = if show_quick {
-            let q_card = Rect::new(term_x, t_card.bottom() + gap, actual_term_w, quick_h);
-            let q_pad = (8.0 * scale).round();
-            let q_head = (28.0 * scale).round();
-            let q_gap = (5.0 * scale).round();
-            let grid_y = q_card.y + q_head;
-            let grid_h = (q_card.h - q_head - q_pad).max(24.0);
-            let cell_w = ((q_card.w - q_pad * 2.0 - q_gap) * 0.5).max(30.0);
-            let cell_h = ((grid_h - q_gap) * 0.5).max(20.0);
-            let btns = [
-                Rect::new(q_card.x + q_pad, grid_y, cell_w, cell_h),
-                Rect::new(q_card.x + q_pad + cell_w + q_gap, grid_y, cell_w, cell_h),
-                Rect::new(q_card.x + q_pad, grid_y + cell_h + q_gap, cell_w, cell_h),
-                Rect::new(
-                    q_card.x + q_pad + cell_w + q_gap,
-                    grid_y + cell_h + q_gap,
-                    cell_w,
-                    cell_h,
-                ),
-            ];
-            (Some(q_card), btns)
-        } else {
-            (None, [Rect::default(); 4])
-        };
-
-        (
-            Some(t_card),
-            t_area,
-            t_sb,
-            clr_btn,
-            quick_opt,
-            quick_btns,
-            term_x - gap,
-        )
-    } else {
-        (
-            None,
-            Rect::default(),
-            Rect::default(),
-            Rect::default(),
-            None,
-            [Rect::default(); 4],
-            pad + inner_w,
-        )
-    };
 
     // Centro: Editor de código (+ banner contextual de consejos de error si hay diagnósticos)
     let editor_w = (editor_right - editor_x).max(160.0);
@@ -616,8 +564,6 @@ pub fn compute_editor_layout(
         terminal_area,
         terminal_scrollbar,
         btn_clear_term,
-        quick_cmds_card,
-        quick_cmd_buttons,
         bottom_nav,
         btn_home,
         status_focus,
@@ -856,19 +802,16 @@ mod tests {
             let term = layout
                 .terminal_card
                 .expect("La terminal debe permanecer visible");
-            let quick = layout
-                .quick_cmds_card
-                .expect("Comandos rápidos deben permanecer visibles");
 
-            // La terminal ocupa una proporción generosa (~39%) y conserva buena altura útil.
+            // La terminal ocupa una proporción generosa (~39%) y toda la altura del cuerpo.
             assert!(
                 term.w >= w * 0.36,
                 "Terminal demasiado estrecha en {w}x{h}: {}",
                 term.w
             );
             assert!(
-                layout.terminal_area.h > quick.h * 3.0,
-                "Área de terminal debe dominar sobre comandos rápidos en {w}x{h}"
+                (term.h - layout.editor_card.h).abs() <= 1.0,
+                "La terminal debe ocupar la misma altura completa que el editor en {w}x{h}"
             );
 
             // Sin solapamiento entre columnas ni en la barra inferior.

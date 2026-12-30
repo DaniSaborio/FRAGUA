@@ -16,12 +16,13 @@
 //!   `Ctrl+P` ([`workspace::finder`]).
 //! - [`syntax`]: Resaltado sintáctico al vuelo con `tree-sitter-highlight`.
 //! - [`diagnostics`]: Consejos de error en vivo (`tree-sitter` + enriquecimiento LSP).
-//! - [`lsp`]: Cliente LSP nativo JSON-RPC 2.0 sobre stdio (Rust, Bash, TS/JS y PHP).
+//! - [`lsp`]: Cliente LSP nativo JSON-RPC 2.0 sobre stdio (`lsp::client`, `lsp::protocol`)
+//!   y modal interactivo Gestor de Servidores (`lsp::manager_ui`).
 //! - [`terminal`]: Terminal PTY nativa Linux ([`terminal::pty`]), emulador VT100/ANSI
-//!   ([`terminal::ansi`]) y comandos rápidos por proyecto.
-//! - [`renderer`]: Inicialización WGPU, shader SDF de tarjetas ([`renderer::rects`]),
-//!   construcción de escenas ([`renderer::scene`], [`renderer::welcome_scene`]) y capa
-//!   tipográfica `glyphon` ([`renderer::text`]).
+//!   ([`terminal::ansi`]) y logotipo de arranque ForgeSH ([`terminal::banner`]).
+//! - [`renderer`]: Inicialización WGPU (Vulkan + WGSL), shader de rectángulos
+//!   ([`renderer::rects`]), construcción de escenas ([`renderer::scene`],
+//!   [`renderer::welcome_scene`]) y capa tipográfica `glyphon` ([`renderer::text`]).
 
 mod app;
 mod diagnostics;

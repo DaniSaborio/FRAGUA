@@ -59,12 +59,10 @@ pub struct TextLayer {
     pub(super) btn_diag_prev_buf: Buffer,
     pub(super) btn_diag_next_buf: Buffer,
 
-    // Panel derecho (Terminal + Comandos rápidos)
+    // Panel derecho (Terminal PTY)
     pub(super) term_header_buf: Buffer,
     pub(super) term_clear_buf: Buffer,
     pub(super) term_buf: Buffer,
-    pub(super) quick_header_buf: Buffer,
-    pub(super) quick_btn_bufs: [Buffer; 4],
 
     // Barra inferior (Inicio, Foco, Archivo, LSP/Abrir/Guardar, Coords, Controles)
     pub(super) btn_home_buf: Buffer,
@@ -178,13 +176,6 @@ impl TextLayer {
             term_header_buf: make_buf(small_m),
             term_clear_buf: make_buf(small_m),
             term_buf: make_buf(term_m),
-            quick_header_buf: make_buf(small_m),
-            quick_btn_bufs: [
-                make_buf(small_m),
-                make_buf(small_m),
-                make_buf(small_m),
-                make_buf(small_m),
-            ],
 
             btn_home_buf: make_buf(small_m),
             status_focus_buf: make_buf(small_m),
@@ -273,10 +264,6 @@ impl TextLayer {
         self.term_header_buf.set_metrics(small_m);
         self.term_clear_buf.set_metrics(small_m);
         self.term_buf.set_metrics(term_m);
-        self.quick_header_buf.set_metrics(small_m);
-        for b in &mut self.quick_btn_bufs {
-            b.set_metrics(small_m);
-        }
 
         self.btn_home_buf.set_metrics(small_m);
         self.status_focus_buf.set_metrics(small_m);
