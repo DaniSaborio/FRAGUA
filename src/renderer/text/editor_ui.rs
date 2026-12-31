@@ -14,20 +14,23 @@ use crate::editor::EditorState;
 use crate::input::FocusTarget;
 use crate::lsp::protocol::{LspSeverity, completion_kind_tag};
 use crate::lsp::{
-    CompletionPopup, HoverPopup, LspManager, LspServerModal, LspServerRowState, LspStatusState,
+    CodeActionPopup, CompletionPopup, HoverPopup, LspManager, LspServerModal, LspServerRowState,
+    LspStatusState, RenamePrompt, SignatureHelpPopup,
 };
 use crate::renderer::scene::{
-    LSP_COMPLETION_MAX_ROWS, completion_popup_rect, hover_popup_rect, lsp_modal_row_height,
+    LSP_COMPLETION_MAX_ROWS, code_action_popup_rect, completion_popup_rect, hover_popup_rect,
+    lsp_modal_row_height, rename_prompt_rect, signature_popup_rect,
 };
 use crate::renderer::text::helpers::{
-    append_scrolled_line_spans, centered_pill_area, expand_tabs, rect_bounds, shape_pill_buf,
+    append_scrolled_line_spans, append_windowed_line_spans, centered_pill_area, expand_tabs,
+    rect_bounds, shape_pill_buf,
 };
 use crate::renderer::text::{TextLayer, scaled_metrics};
 use crate::syntax::{Language, SyntaxEngine};
 use crate::terminal::{TerminalState, resolve_cell_colors};
 use crate::ui::layout::{FINDER_HEADER_H, LSP_MODAL_HEADER_H, SIDEBAR_HEADER_H, TERM_HEADER_H};
 use crate::ui::{EditorLayout, Rect, Rgba8, Theme};
-use crate::workspace::{FuzzyFinder, WorkspaceExplorer};
+use crate::workspace::{FuzzyFinder, GlobalSearch, WorkspaceExplorer};
 
 impl TextLayer {
     /// Da forma a todos los textos de la vista del editor y prepara `base_renderer` y `overlay_renderer`.
@@ -43,6 +46,7 @@ impl TextLayer {
         terminal: &TerminalState,
         explorer: &WorkspaceExplorer,
         finder: Option<&FuzzyFinder>,
+        global_search: Option<&GlobalSearch>,
         lsp: &LspManager,
         lsp_modal: Option<&LspServerModal>,
         syntax: &mut SyntaxEngine,
@@ -127,6 +131,16 @@ impl TextLayer {
         } else {
             theme.text_muted
         };
+        if editor.search.replace_mode {
+            for (buf, rect, col) in [
+                (&self.btn_replace_one_buf, layout.btn_replace_one, nav_col),
+                (&self.btn_replace_all_buf, layout.btn_replace_all, clr_col),
+            ] {
+                if let Some(area) = centered_pill_area(buf, rect, sm_h, scale, col) {
+                    base_areas.push(area);
+                }
+            }
+        }
         for (buf, rect, col) in [
             (&self.btn_search_prev_buf, layout.btn_search_prev, nav_col),
             (&self.btn_search_next_buf, layout.btn_search_next, nav_col),
@@ -264,6 +278,13 @@ impl TextLayer {
         if let Some(t_card) = layout.terminal_card {
             let term_head_h = (TERM_HEADER_H * scale).round();
             let t_head_y = t_card.y + ((term_head_h - sm_h) * 0.5).max(4.0 * scale);
+            let show_switch_shell =
+                terminal.can_switch_shell() && layout.btn_switch_shell.w > 0.0;
+            let header_right = if show_switch_shell {
+                layout.btn_switch_shell.x
+            } else {
+                layout.btn_clear_term.x
+            };
             base_areas.push(TextArea {
                 buffer: &self.term_header_buf,
                 left: t_card.x + 12.0 * scale,
@@ -272,12 +293,23 @@ impl TextLayer {
                 bounds: rect_bounds(Rect::new(
                     t_card.x,
                     t_card.y,
-                    (layout.btn_clear_term.x - t_card.x - 4.0 * scale).max(20.0),
+                    (header_right - t_card.x - 4.0 * scale).max(20.0),
                     term_head_h,
                 )),
                 default_color: theme.text_secondary.to_glyphon(),
                 custom_glyphs: &[],
             });
+            if show_switch_shell {
+                if let Some(area) = centered_pill_area(
+                    &self.term_shell_buf,
+                    layout.btn_switch_shell,
+                    sm_h,
+                    scale,
+                    theme.accent_cyan,
+                ) {
+                    base_areas.push(area);
+                }
+            }
             if let Some(area) = centered_pill_area(
                 &self.term_clear_buf,
                 layout.btn_clear_term,
@@ -389,10 +421,39 @@ impl TextLayer {
             &mut self.swash_cache,
         );
 
-        // ─── 7. Overlay Flotante (Ctrl+P o Popups LSP) ───────────────────────
+        // ─── 7. Overlay Flotante (Ctrl+P, Ctrl+Shift+F o Popups LSP) ─────────
         let mut overlay_areas: Vec<TextArea<'_>> = Vec::new();
         if let Some(f) = finder {
             self.shape_finder_overlay(layout, theme, f, &base_attrs, &bold_attrs);
+            let modal = layout.finder_modal;
+            let f_head_h = (FINDER_HEADER_H * scale).round();
+            let list_top = modal.y + ((FINDER_HEADER_H + 6.0) * scale).round();
+            let list_h = (modal.h - (FINDER_HEADER_H + 14.0) * scale).max(20.0);
+            overlay_areas.push(TextArea {
+                buffer: &self.finder_header_buf,
+                left: modal.x + 14.0 * scale,
+                top: modal.y + ((f_head_h - ui_h) * 0.5).max(0.0),
+                scale: 1.0,
+                bounds: rect_bounds(modal),
+                default_color: theme.text_primary.to_glyphon(),
+                custom_glyphs: &[],
+            });
+            overlay_areas.push(TextArea {
+                buffer: &self.finder_list_buf,
+                left: modal.x + 12.0 * scale,
+                top: list_top,
+                scale: 1.0,
+                bounds: rect_bounds(Rect::new(
+                    modal.x + 8.0 * scale,
+                    list_top,
+                    modal.w - 16.0 * scale,
+                    list_h,
+                )),
+                default_color: theme.text_secondary.to_glyphon(),
+                custom_glyphs: &[],
+            });
+        } else if let Some(gs) = global_search {
+            self.shape_global_search_overlay(layout, theme, gs, &base_attrs, &bold_attrs);
             let modal = layout.finder_modal;
             let f_head_h = (FINDER_HEADER_H * scale).round();
             let list_top = modal.y + ((FINDER_HEADER_H + 6.0) * scale).round();
@@ -544,6 +605,43 @@ impl TextLayer {
                 default_color: theme.text_muted.to_glyphon(),
                 custom_glyphs: &[],
             });
+        } else if let Some(rename) = &lsp.rename_prompt {
+            let rect = rename_prompt_rect(layout, self, theme, editor, rename);
+            self.shape_rename_overlay(rect, layout, theme, rename, &base_attrs, &bold_attrs);
+            let pad = (9.0 * scale).round();
+            overlay_areas.push(TextArea {
+                buffer: &self.lsp_popup_buf,
+                left: rect.x + pad,
+                top: rect.y + pad,
+                scale: 1.0,
+                bounds: rect_bounds(Rect::new(
+                    rect.x + 6.0 * scale,
+                    rect.y + 6.0 * scale,
+                    (rect.w - 12.0 * scale).max(20.0),
+                    (rect.h - 12.0 * scale).max(12.0),
+                )),
+                default_color: theme.text_primary.to_glyphon(),
+                custom_glyphs: &[],
+            });
+        } else if let Some(ca) = &lsp.code_actions {
+            if let Some(rect) = code_action_popup_rect(layout, self, theme, editor, ca) {
+                self.shape_code_actions_overlay(rect, layout, theme, ca, &base_attrs, &bold_attrs);
+                let pad = (8.0 * scale).round();
+                overlay_areas.push(TextArea {
+                    buffer: &self.lsp_popup_buf,
+                    left: rect.x + 11.0 * scale,
+                    top: rect.y + pad,
+                    scale: 1.0,
+                    bounds: rect_bounds(Rect::new(
+                        rect.x + 6.0 * scale,
+                        rect.y + pad,
+                        (rect.w - 12.0 * scale).max(20.0),
+                        (rect.h - pad * 2.0).max(12.0),
+                    )),
+                    default_color: theme.text_primary.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
         } else if let Some(popup) = &lsp.completion {
             if let Some(rect) = completion_popup_rect(layout, self, theme, editor, popup) {
                 self.shape_completion_overlay(rect, layout, theme, popup, &base_attrs, &bold_attrs);
@@ -560,6 +658,25 @@ impl TextLayer {
                         (rect.h - pad * 2.0).max(12.0),
                     )),
                     default_color: theme.text_primary.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+        } else if let Some(sig) = &lsp.signature_help {
+            if let Some(rect) = signature_popup_rect(layout, self, theme, editor, sig) {
+                self.shape_signature_overlay(rect, layout, theme, sig, &base_attrs, &bold_attrs);
+                let pad = (9.0 * scale).round();
+                overlay_areas.push(TextArea {
+                    buffer: &self.lsp_popup_buf,
+                    left: rect.x + pad,
+                    top: rect.y + pad,
+                    scale: 1.0,
+                    bounds: rect_bounds(Rect::new(
+                        rect.x + 6.0 * scale,
+                        rect.y + 6.0 * scale,
+                        (rect.w - 12.0 * scale).max(20.0),
+                        (rect.h - 12.0 * scale).max(12.0),
+                    )),
+                    default_color: theme.text_code.to_glyphon(),
                     custom_glyphs: &[],
                 });
             }
@@ -604,11 +721,14 @@ impl TextLayer {
         bold_attrs: &Attrs<'_>,
     ) -> f32 {
         let scale = layout.scale;
-        let search_text_w = if layout.btn_search_prev.w > 0.0 {
-            (layout.btn_search_prev.x - layout.search_bar.x - 20.0 * scale).max(60.0)
+        let right_edge = if editor.search.replace_mode && layout.btn_replace_one.w > 0.0 {
+            layout.btn_replace_one.x
+        } else if layout.btn_search_prev.w > 0.0 {
+            layout.btn_search_prev.x
         } else {
-            (layout.search_bar.w - 24.0 * scale).max(60.0)
+            layout.search_bar.right() - 4.0 * scale
         };
+        let search_text_w = (right_edge - layout.search_bar.x - 20.0 * scale).max(60.0);
         let search_active = editor.search.active;
         let query_display = if editor.search.query.is_empty() {
             "Buscar en el archivo actual..."
@@ -617,15 +737,22 @@ impl TextLayer {
         };
         let query_color = if editor.search.query.is_empty() {
             theme.text_muted
-        } else if search_active {
+        } else if search_active && !editor.search.focus_replace {
             theme.text_primary
         } else {
             theme.text_secondary
         };
 
-        let (cursor_glyph, count_label, count_color) = if search_active {
+        let (find_cursor, count_label, count_color) = if search_active {
             let (lbl, col) = if editor.search.query.is_empty() {
-                ("  Enter siguiente · Esc cerrar".to_string(), theme.text_muted)
+                (
+                    if editor.search.replace_mode {
+                        "  Tab cambiar".to_string()
+                    } else {
+                        "  Enter sig · Ctrl+H remp · Esc".to_string()
+                    },
+                    theme.text_muted,
+                )
             } else if editor.search.matches.is_empty() {
                 ("  0/0".to_string(), theme.accent_red)
             } else {
@@ -638,11 +765,11 @@ impl TextLayer {
                     theme.accent_cyan,
                 )
             };
-            ("│", lbl, col)
+            (if editor.search.focus_replace { "" } else { "│" }, lbl, col)
         } else {
-            ("", "  [Ctrl+F]".to_string(), theme.text_muted)
+            ("", "  [Ctrl+F · Ctrl+H · Ctrl+Shift+F]".to_string(), theme.text_muted)
         };
-        let prefix_col = if search_active {
+        let prefix_col = if search_active && !editor.search.focus_replace {
             theme.accent_cyan
         } else {
             theme.accent_primary
@@ -650,26 +777,76 @@ impl TextLayer {
 
         self.search_buf
             .set_size(Some(search_text_w), Some(layout.search_bar.h));
-        self.search_buf.set_rich_text(
-            [
-                ("Buscar › ", bold_attrs.clone().color(prefix_col.to_glyphon())),
-                (
-                    query_display,
-                    base_attrs.clone().color(query_color.to_glyphon()),
-                ),
-                (
-                    cursor_glyph,
-                    base_attrs.clone().color(theme.accent_yellow.to_glyphon()),
-                ),
-                (
-                    count_label.as_str(),
-                    base_attrs.clone().color(count_color.to_glyphon()),
-                ),
-            ],
-            base_attrs,
-            Shaping::Advanced,
-            None,
-        );
+        if editor.search.replace_mode {
+            let rep_disp = if editor.search.replace_text.is_empty() {
+                "nuevo texto..."
+            } else {
+                editor.search.replace_text.as_str()
+            };
+            let rep_col = if editor.search.replace_text.is_empty() {
+                theme.text_muted
+            } else if editor.search.focus_replace {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            let rep_prefix_col = if editor.search.focus_replace {
+                theme.accent_orange
+            } else {
+                theme.text_muted
+            };
+            let rep_cursor = if editor.search.focus_replace { "│" } else { "" };
+            self.search_buf.set_rich_text(
+                [
+                    ("Buscar › ", bold_attrs.clone().color(prefix_col.to_glyphon())),
+                    (
+                        query_display,
+                        base_attrs.clone().color(query_color.to_glyphon()),
+                    ),
+                    (
+                        find_cursor,
+                        base_attrs.clone().color(theme.accent_yellow.to_glyphon()),
+                    ),
+                    (
+                        count_label.as_str(),
+                        base_attrs.clone().color(count_color.to_glyphon()),
+                    ),
+                    (
+                        "   │   Reemplazar › ",
+                        bold_attrs.clone().color(rep_prefix_col.to_glyphon()),
+                    ),
+                    (rep_disp, base_attrs.clone().color(rep_col.to_glyphon())),
+                    (
+                        rep_cursor,
+                        base_attrs.clone().color(theme.accent_yellow.to_glyphon()),
+                    ),
+                ],
+                base_attrs,
+                Shaping::Advanced,
+                None,
+            );
+        } else {
+            self.search_buf.set_rich_text(
+                [
+                    ("Buscar › ", bold_attrs.clone().color(prefix_col.to_glyphon())),
+                    (
+                        query_display,
+                        base_attrs.clone().color(query_color.to_glyphon()),
+                    ),
+                    (
+                        find_cursor,
+                        base_attrs.clone().color(theme.accent_yellow.to_glyphon()),
+                    ),
+                    (
+                        count_label.as_str(),
+                        base_attrs.clone().color(count_color.to_glyphon()),
+                    ),
+                ],
+                base_attrs,
+                Shaping::Advanced,
+                None,
+            );
+        }
         self.search_buf
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -683,6 +860,24 @@ impl TextLayer {
         } else {
             theme.text_muted
         };
+        if editor.search.replace_mode {
+            shape_pill_buf(
+                &mut self.font_system,
+                &mut self.btn_replace_one_buf,
+                layout.btn_replace_one,
+                "Remp",
+                bold_attrs,
+                nav_col,
+            );
+            shape_pill_buf(
+                &mut self.font_system,
+                &mut self.btn_replace_all_buf,
+                layout.btn_replace_all,
+                "Todo",
+                bold_attrs,
+                clr_col,
+            );
+        }
         shape_pill_buf(
             &mut self.font_system,
             &mut self.btn_search_prev_buf,
@@ -933,9 +1128,20 @@ impl TextLayer {
         base_attrs: &Attrs<'_>,
     ) {
         let visible_lines = self.visible_code_lines(layout);
+        let visible_cols = self.visible_code_cols(layout);
         let total_lines = editor.total_lines();
         let start_line = editor.scroll_y.min(total_lines.saturating_sub(1));
-        let end_line = (start_line + visible_lines).min(total_lines);
+        let wrapped_rows = editor
+            .word_wrap
+            .then(|| editor.visible_wrapped_rows(visible_lines, visible_cols, theme.tab_width));
+        let end_line = if let Some(wrows) = &wrapped_rows {
+            wrows
+                .last()
+                .map(|r| (r.logical_line + 1).min(total_lines))
+                .unwrap_or(start_line)
+        } else {
+            (start_line + visible_lines).min(total_lines)
+        };
         let (cursor_line, _) = editor.cursor_line_col();
 
         let context_start = start_line.saturating_sub(24);
@@ -951,18 +1157,108 @@ impl TextLayer {
             syntax.highlight_viewport_lines(&prefix_lines, &raw_visible_lines, theme);
 
         let digits = total_lines.max(1).to_string().len().max(3);
-        let mut gutter_owned: Vec<(String, Rgba8)> = Vec::with_capacity(end_line - start_line);
-        for line_idx in start_line..end_line {
-            let color = match diagnostic_on_line(&editor.diagnostics, line_idx).map(|d| d.severity) {
-                Some(LspSeverity::Error) => theme.accent_red,
-                Some(LspSeverity::Warning) => theme.accent_yellow,
-                _ if line_idx == cursor_line => theme.text_primary,
-                _ => theme.text_muted,
-            };
-            gutter_owned.push((
-                format!("{:>width$}\n", line_idx + 1, width = digits),
-                color,
-            ));
+        let mut gutter_owned: Vec<(String, Rgba8)> = Vec::with_capacity(visible_lines);
+        let mut code_owned: Vec<(String, Rgba8)> = Vec::with_capacity(visible_lines * 6);
+
+        if let Some(wrows) = &wrapped_rows {
+            for wr in wrows {
+                let line_idx = wr.logical_line;
+                let color =
+                    match diagnostic_on_line(&editor.diagnostics, line_idx).map(|d| d.severity) {
+                        Some(LspSeverity::Error) => theme.accent_red,
+                        Some(LspSeverity::Warning) => theme.accent_yellow,
+                        _ if line_idx == cursor_line => theme.text_primary,
+                        _ => theme.text_muted,
+                    };
+                if wr.wrap_idx == 0 {
+                    gutter_owned.push((
+                        format!("{:>width$}\n", line_idx + 1, width = digits),
+                        color,
+                    ));
+                } else {
+                    gutter_owned.push((
+                        format!("{:>width$}\n", "·", width = digits),
+                        theme.text_muted,
+                    ));
+                }
+
+                let rel = line_idx - start_line;
+                if let Some(line_str) = raw_visible_lines.get(rel) {
+                    let line_spans = highlighted.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+                    append_windowed_line_spans(
+                        line_str,
+                        line_spans,
+                        wr.vis_start,
+                        wr.vis_end,
+                        theme.text_code,
+                        &mut code_owned,
+                    );
+                    if wr.is_last_segment
+                        && let Some(diag) = diagnostic_on_line(&editor.diagnostics, line_idx)
+                    {
+                        let drawn_cols = wr.vis_end.saturating_sub(wr.vis_start);
+                        if drawn_cols + 4 < visible_cols {
+                            let avail = visible_cols.saturating_sub(drawn_cols + 3);
+                            let raw_hint = diag.inline_summary();
+                            let hint = truncate_chars(&raw_hint, avail.max(12));
+                            let hint_col = match diag.severity {
+                                LspSeverity::Error => theme.accent_red.with_alpha(230),
+                                LspSeverity::Warning => theme.accent_yellow.with_alpha(220),
+                                LspSeverity::Information => theme.accent_cyan.with_alpha(210),
+                                LspSeverity::Hint => theme.text_muted,
+                            };
+                            code_owned.push((format!("   {hint}"), hint_col));
+                        }
+                    }
+                }
+                code_owned.push(("\n".into(), theme.text_code));
+            }
+        } else {
+            for line_idx in start_line..end_line {
+                let color =
+                    match diagnostic_on_line(&editor.diagnostics, line_idx).map(|d| d.severity) {
+                        Some(LspSeverity::Error) => theme.accent_red,
+                        Some(LspSeverity::Warning) => theme.accent_yellow,
+                        _ if line_idx == cursor_line => theme.text_primary,
+                        _ => theme.text_muted,
+                    };
+                gutter_owned.push((
+                    format!("{:>width$}\n", line_idx + 1, width = digits),
+                    color,
+                ));
+            }
+
+            for (row, line_str) in raw_visible_lines.iter().enumerate() {
+                let line_idx = start_line + row;
+                let line_spans = highlighted.get(row).map(Vec::as_slice).unwrap_or(&[]);
+                append_scrolled_line_spans(
+                    line_str,
+                    line_spans,
+                    editor.scroll_x,
+                    theme.text_code,
+                    &mut code_owned,
+                );
+
+                // Inline Error Advice (Error Lens) al final de cada línea con error o aviso
+                if let Some(diag) = diagnostic_on_line(&editor.diagnostics, line_idx) {
+                    let line_vis_len = line_str.chars().count();
+                    let drawn_cols = line_vis_len.saturating_sub(editor.scroll_x);
+                    if drawn_cols + 4 < visible_cols {
+                        let avail = visible_cols.saturating_sub(drawn_cols + 3);
+                        let raw_hint = diag.inline_summary();
+                        let hint = truncate_chars(&raw_hint, avail.max(12));
+                        let hint_col = match diag.severity {
+                            LspSeverity::Error => theme.accent_red.with_alpha(230),
+                            LspSeverity::Warning => theme.accent_yellow.with_alpha(220),
+                            LspSeverity::Information => theme.accent_cyan.with_alpha(210),
+                            LspSeverity::Hint => theme.text_muted,
+                        };
+                        code_owned.push((format!("   {hint}"), hint_col));
+                    }
+                }
+
+                code_owned.push(("\n".into(), theme.text_code));
+            }
         }
 
         self.gutter_buf.set_size(
@@ -977,40 +1273,6 @@ impl TextLayer {
             .set_rich_text(gutter_rich, base_attrs, Shaping::Advanced, None);
         self.gutter_buf
             .shape_until_scroll(&mut self.font_system, false);
-
-        let visible_cols = self.visible_code_cols(layout);
-        let mut code_owned: Vec<(String, Rgba8)> = Vec::with_capacity((end_line - start_line) * 6);
-        for (row, line_str) in raw_visible_lines.iter().enumerate() {
-            let line_idx = start_line + row;
-            let line_spans = highlighted.get(row).map(Vec::as_slice).unwrap_or(&[]);
-            append_scrolled_line_spans(
-                line_str,
-                line_spans,
-                editor.scroll_x,
-                theme.text_code,
-                &mut code_owned,
-            );
-
-            // Inline Error Advice (Error Lens) al final de cada línea con error o aviso
-            if let Some(diag) = diagnostic_on_line(&editor.diagnostics, line_idx) {
-                let line_vis_len = line_str.chars().count();
-                let drawn_cols = line_vis_len.saturating_sub(editor.scroll_x);
-                if drawn_cols + 4 < visible_cols {
-                    let avail = visible_cols.saturating_sub(drawn_cols + 3);
-                    let raw_hint = diag.inline_summary();
-                    let hint = truncate_chars(&raw_hint, avail.max(12));
-                    let hint_col = match diag.severity {
-                        LspSeverity::Error => theme.accent_red.with_alpha(230),
-                        LspSeverity::Warning => theme.accent_yellow.with_alpha(220),
-                        LspSeverity::Information => theme.accent_cyan.with_alpha(210),
-                        LspSeverity::Hint => theme.text_muted,
-                    };
-                    code_owned.push((format!("   {hint}"), hint_col));
-                }
-            }
-
-            code_owned.push(("\n".into(), theme.text_code));
-        }
 
         self.code_buf.set_size(
             Some(layout.code_area.w + self.char_width * 4.0),
@@ -1163,8 +1425,15 @@ impl TextLayer {
                 String::new()
             };
 
+            let show_switch_shell =
+                terminal.can_switch_shell() && layout.btn_switch_shell.w > 0.0;
+            let header_right = if show_switch_shell {
+                layout.btn_switch_shell.x
+            } else {
+                layout.btn_clear_term.x
+            };
             self.term_header_buf.set_size(
-                Some((layout.btn_clear_term.x - t_card.x - 16.0 * scale).max(60.0)),
+                Some((header_right - t_card.x - 16.0 * scale).max(60.0)),
                 Some(28.0 * scale),
             );
             self.term_header_buf.set_rich_text(
@@ -1188,6 +1457,17 @@ impl TextLayer {
             );
             self.term_header_buf
                 .shape_until_scroll(&mut self.font_system, false);
+
+            if show_switch_shell {
+                shape_pill_buf(
+                    &mut self.font_system,
+                    &mut self.term_shell_buf,
+                    layout.btn_switch_shell,
+                    "Shell ⇄",
+                    bold_attrs,
+                    theme.accent_cyan,
+                );
+            }
 
             shape_pill_buf(
                 &mut self.font_system,
@@ -1454,15 +1734,18 @@ impl TextLayer {
         };
         let coords_text_w = (controls_left_limit - (layout.bottom_controls.x + 12.0 * scale)).max(0.0);
 
+        let wrap_tag = if editor.word_wrap { " · Wrap" } else { "" };
+        let fmt_tag = if editor.format_on_save { " · Fmt" } else { "" };
         let pos_text = if coords_text_w >= 210.0 * scale {
             format!(
-                "Ln {}, Col {}{} · UTF-8",
+                "Ln {}, Col {}{}{} · UTF-8",
                 cursor_line + 1,
                 cursor_col + 1,
-                sel_info
+                sel_info,
+                format!("{wrap_tag}{fmt_tag}")
             )
         } else {
-            format!("Ln {}:{}", cursor_line + 1, cursor_col + 1)
+            format!("Ln {}:{}{}", cursor_line + 1, cursor_col + 1, wrap_tag)
         };
         if coords_text_w >= 40.0 * scale {
             self.status_coords_buf
@@ -1645,6 +1928,279 @@ impl TextLayer {
 
         self.lsp_popup_buf.set_size(
             Some((rect.w - 20.0 * scale).max(60.0)),
+            Some((rect.h - 12.0 * scale).max(20.0)),
+        );
+        let rich: Vec<(&str, Attrs<'_>)> = spans
+            .iter()
+            .map(|(s, c, is_bold)| {
+                let a = if *is_bold {
+                    bold_attrs.clone()
+                } else {
+                    base_attrs.clone()
+                };
+                (s.as_str(), a.color(c.to_glyphon()))
+            })
+            .collect();
+        self.lsp_popup_buf
+            .set_rich_text(rich, base_attrs, Shaping::Advanced, None);
+        self.lsp_popup_buf
+            .shape_until_scroll(&mut self.font_system, false);
+    }
+
+    fn shape_global_search_overlay(
+        &mut self,
+        layout: &EditorLayout,
+        theme: &Theme,
+        gs: &GlobalSearch,
+        base_attrs: &Attrs<'_>,
+        bold_attrs: &Attrs<'_>,
+    ) {
+        let scale = layout.scale;
+        let modal = layout.finder_modal;
+        let status_txt = if gs.scanning {
+            format!("  [Buscando... {}]", gs.matches.len())
+        } else if gs.query.trim().is_empty() {
+            "  [Enter abrir · Esc cerrar]".to_string()
+        } else {
+            let plus = if gs.truncated { "+" } else { "" };
+            format!(
+                "  [{}{plus} en {} arch.]",
+                gs.matches.len(),
+                gs.distinct_file_count()
+            )
+        };
+        let q_disp = if gs.query.is_empty() {
+            "Buscar texto en todo el proyecto..."
+        } else {
+            gs.query.as_str()
+        };
+        let q_col = if gs.query.is_empty() {
+            theme.text_muted
+        } else {
+            theme.text_primary
+        };
+
+        self.finder_header_buf
+            .set_size(Some(modal.w - 24.0 * scale), Some(38.0 * scale));
+        self.finder_header_buf.set_rich_text(
+            [
+                (
+                    "Proyecto › ",
+                    bold_attrs.clone().color(theme.accent_cyan.to_glyphon()),
+                ),
+                (q_disp, base_attrs.clone().color(q_col.to_glyphon())),
+                (
+                    "│",
+                    base_attrs.clone().color(theme.accent_yellow.to_glyphon()),
+                ),
+                (
+                    status_txt.as_str(),
+                    base_attrs.clone().color(theme.accent_cyan.to_glyphon()),
+                ),
+            ],
+            base_attrs,
+            Shaping::Advanced,
+            None,
+        );
+        self.finder_header_buf
+            .shape_until_scroll(&mut self.font_system, false);
+
+        let row_h = (theme.ui_line_height * scale).round().max(1.0);
+        let list_h = (modal.h - (FINDER_HEADER_H + 14.0) * scale).max(20.0);
+        let max_items = ((list_h / row_h).floor() as usize).max(1);
+        let matches = gs.visible_matches(max_items);
+        let sel_offset = gs.visible_selected_offset(max_items);
+
+        let mut list_owned: Vec<(String, Rgba8, bool)> = Vec::with_capacity(matches.len() * 3 + 1);
+        if matches.is_empty() {
+            let empty_msg = if gs.query.trim().is_empty() {
+                "  Escribe para buscar en todos los archivos del proyecto."
+            } else if gs.scanning {
+                "  Buscando coincidencias..."
+            } else {
+                "  Sin coincidencias en el proyecto."
+            };
+            list_owned.push((empty_msg.into(), theme.text_muted, false));
+        } else {
+            for (idx, m) in matches.iter().enumerate() {
+                let is_sel = idx == sel_offset;
+                let prefix = if is_sel { "▸ " } else { "  " };
+                let loc = format!("{prefix}{}:{}  ", m.display_path, m.line + 1);
+                let loc_col = if is_sel {
+                    theme.accent_cyan
+                } else {
+                    theme.accent_yellow
+                };
+                let prev_col = if is_sel {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                };
+                list_owned.push((loc, loc_col, is_sel));
+                list_owned.push((format!("{}\n", truncate_chars(&m.preview, 72)), prev_col, false));
+            }
+        }
+
+        self.finder_list_buf
+            .set_size(Some(modal.w - 24.0 * scale), Some(list_h));
+        let list_rich: Vec<(&str, Attrs<'_>)> = list_owned
+            .iter()
+            .map(|(s, c, is_bold)| {
+                let a = if *is_bold {
+                    bold_attrs.clone()
+                } else {
+                    base_attrs.clone()
+                };
+                (s.as_str(), a.color(c.to_glyphon()))
+            })
+            .collect();
+        self.finder_list_buf
+            .set_rich_text(list_rich, base_attrs, Shaping::Advanced, None);
+        self.finder_list_buf
+            .shape_until_scroll(&mut self.font_system, false);
+    }
+
+    fn shape_code_actions_overlay(
+        &mut self,
+        rect: Rect,
+        layout: &EditorLayout,
+        theme: &Theme,
+        popup: &CodeActionPopup,
+        base_attrs: &Attrs<'_>,
+        bold_attrs: &Attrs<'_>,
+    ) {
+        let scale = layout.scale;
+        let mut spans: Vec<(String, Rgba8, bool)> = Vec::with_capacity(popup.actions.len() * 3 + 2);
+        spans.push((
+            "⚡ Acciones rápidas (Enter aplicar · Esc cerrar)\n".into(),
+            theme.accent_yellow,
+            true,
+        ));
+        for (idx, act) in popup.actions.iter().take(LSP_COMPLETION_MAX_ROWS).enumerate() {
+            let is_sel = idx == popup.selected;
+            let prefix = if is_sel { "▸ " } else { "  " };
+            let badge = if act.is_preferred { "★ " } else { "" };
+            spans.push((
+                format!("{prefix}{badge}"),
+                if is_sel {
+                    theme.accent_yellow
+                } else {
+                    theme.text_muted
+                },
+                is_sel,
+            ));
+            spans.push((
+                format!("{}\n", truncate_chars(&act.title, 62)),
+                if is_sel {
+                    theme.text_primary
+                } else {
+                    theme.text_code
+                },
+                is_sel,
+            ));
+        }
+
+        self.lsp_popup_buf.set_size(
+            Some((rect.w - 20.0 * scale).max(60.0)),
+            Some((rect.h - 12.0 * scale).max(20.0)),
+        );
+        let rich: Vec<(&str, Attrs<'_>)> = spans
+            .iter()
+            .map(|(s, c, is_bold)| {
+                let a = if *is_bold {
+                    bold_attrs.clone()
+                } else {
+                    base_attrs.clone()
+                };
+                (s.as_str(), a.color(c.to_glyphon()))
+            })
+            .collect();
+        self.lsp_popup_buf
+            .set_rich_text(rich, base_attrs, Shaping::Advanced, None);
+        self.lsp_popup_buf
+            .shape_until_scroll(&mut self.font_system, false);
+    }
+
+    fn shape_signature_overlay(
+        &mut self,
+        rect: Rect,
+        layout: &EditorLayout,
+        theme: &Theme,
+        sig: &SignatureHelpPopup,
+        base_attrs: &Attrs<'_>,
+        bold_attrs: &Attrs<'_>,
+    ) {
+        let scale = layout.scale;
+        let label = &sig.help.label;
+        let mut spans: Vec<(String, Rgba8, bool)> = Vec::new();
+
+        // Resaltar el parámetro activo dentro de la firma si está disponible
+        if let Some(active_idx) = sig.help.active_param
+            && let Some(active_param) = sig.help.params.get(active_idx)
+            && !active_param.is_empty()
+            && let Some(pos) = label.find(active_param.as_str())
+        {
+            if pos > 0 {
+                spans.push((label[..pos].to_string(), theme.text_code, false));
+            }
+            spans.push((active_param.clone(), theme.accent_yellow, true));
+            let after = pos + active_param.len();
+            if after < label.len() {
+                spans.push((label[after..].to_string(), theme.text_code, false));
+            }
+            spans.push(("\n".into(), theme.text_code, false));
+        } else {
+            spans.push((format!("{label}\n"), theme.accent_cyan, true));
+        }
+
+        if let Some(doc) = &sig.help.doc {
+            spans.push((truncate_chars(doc, 76), theme.text_secondary, false));
+        }
+
+        self.lsp_popup_buf.set_size(
+            Some((rect.w - 18.0 * scale).max(60.0)),
+            Some((rect.h - 12.0 * scale).max(20.0)),
+        );
+        let rich: Vec<(&str, Attrs<'_>)> = spans
+            .iter()
+            .map(|(s, c, is_bold)| {
+                let a = if *is_bold {
+                    bold_attrs.clone()
+                } else {
+                    base_attrs.clone()
+                };
+                (s.as_str(), a.color(c.to_glyphon()))
+            })
+            .collect();
+        self.lsp_popup_buf
+            .set_rich_text(rich, base_attrs, Shaping::Advanced, None);
+        self.lsp_popup_buf
+            .shape_until_scroll(&mut self.font_system, false);
+    }
+
+    fn shape_rename_overlay(
+        &mut self,
+        rect: Rect,
+        layout: &EditorLayout,
+        theme: &Theme,
+        rename: &RenamePrompt,
+        base_attrs: &Attrs<'_>,
+        bold_attrs: &Attrs<'_>,
+    ) {
+        let scale = layout.scale;
+        let spans: Vec<(String, Rgba8, bool)> = vec![
+            (
+                format!("Renombrar `{}`  (Enter aplicar · Esc cancelar)\n", rename.original),
+                theme.accent_orange,
+                true,
+            ),
+            ("› ".into(), theme.accent_cyan, true),
+            (rename.input.clone(), theme.text_primary, false),
+            ("│".into(), theme.accent_yellow, true),
+        ];
+
+        self.lsp_popup_buf.set_size(
+            Some((rect.w - 18.0 * scale).max(60.0)),
             Some((rect.h - 12.0 * scale).max(20.0)),
         );
         let rich: Vec<(&str, Attrs<'_>)> = spans

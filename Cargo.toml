@@ -1,6 +1,6 @@
 [package]
 name = "fragua"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Fragua — Editor de código nativo acelerado por GPU (winit + wgpu + glyphon) con terminal PTY integrada, pantalla de bienvenida y cero caché en disco"
 authors = ["Fragua Contributors"]

@@ -11,7 +11,9 @@ use crate::app::{App, AppScreen};
 use crate::app::welcome::WelcomeFocus;
 use crate::input::FocusTarget;
 use crate::lsp::client::LspServerKind;
-use crate::renderer::scene::{completion_popup_rect, lsp_modal_row_height};
+use crate::renderer::scene::{
+    code_action_popup_rect, completion_popup_rect, lsp_modal_row_height, rename_prompt_rect,
+};
 use crate::renderer::text::helpers::char_col_for_visual_col;
 use crate::renderer::welcome_scene::{project_row_height, welcome_visible_project_rows};
 use crate::ui::layout::{FINDER_HEADER_H, SIDEBAR_HEADER_H};
@@ -22,6 +24,8 @@ pub enum HoverTarget {
     None,
     // Vista del editor
     SearchBar,
+    BtnReplaceOne,
+    BtnReplaceAll,
     BtnSearchPrev,
     BtnSearchNext,
     BtnSearchClear,
@@ -33,6 +37,7 @@ pub enum HoverTarget {
     BtnSide,
     BtnTerm,
     BtnRestart,
+    BtnSwitchShell,
     BtnClear,
     BtnTreeCollapse,
     BtnDiagPrev,
@@ -103,7 +108,7 @@ impl App {
     }
 
     fn compute_editor_hover(&self, px: f32, py: f32) -> HoverTarget {
-        if self.finder.is_some() {
+        if self.finder.is_some() || self.global_search.is_some() {
             return HoverTarget::None;
         }
         let Some(renderer) = &self.renderer else {
@@ -136,6 +141,14 @@ impl App {
             return HoverTarget::None;
         }
 
+        if self.editor.search.replace_mode {
+            if layout.btn_replace_one.contains(px, py) {
+                return HoverTarget::BtnReplaceOne;
+            }
+            if layout.btn_replace_all.contains(px, py) {
+                return HoverTarget::BtnReplaceAll;
+            }
+        }
         if layout.btn_search_prev.contains(px, py) {
             return HoverTarget::BtnSearchPrev;
         }
@@ -171,6 +184,9 @@ impl App {
         }
         if layout.btn_restart_term.contains(px, py) {
             return HoverTarget::BtnRestart;
+        }
+        if self.terminal.can_switch_shell() && layout.btn_switch_shell.contains(px, py) {
+            return HoverTarget::BtnSwitchShell;
         }
         if layout.btn_clear_term.contains(px, py) {
             return HoverTarget::BtnClear;
@@ -305,6 +321,28 @@ impl App {
             return false;
         }
 
+        // 1A-0. Modal de búsqueda global en proyecto (`Ctrl+Shift+F`)
+        if let Some(gs) = &self.global_search {
+            if !layout.finder_modal.contains(px, py) {
+                self.close_global_search();
+                return true;
+            }
+            let row_h = (self.theme.ui_line_height * layout.scale).round().max(1.0);
+            let list_top = layout.finder_modal.y + ((FINDER_HEADER_H + 6.0) * layout.scale).round();
+            if py >= list_top && py <= layout.finder_modal.bottom() {
+                let list_h =
+                    (layout.finder_modal.h - (FINDER_HEADER_H + 14.0) * layout.scale).max(20.0);
+                let max_items = ((list_h / row_h).floor() as usize).max(1);
+                let clicked_idx = ((py - list_top) / row_h).floor() as usize;
+                if let Some(m) = gs.visible_matches(max_items).get(clicked_idx).cloned() {
+                    self.close_global_search();
+                    self.open_file_at(m.path, m.line, m.col);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // 1A. Modal del Gestor de Servidores LSP (Ctrl+L)
         if self.lsp_modal.is_some() {
             if !layout.lsp_modal.contains(px, py) || layout.lsp_modal_btn_close.contains(px, py) {
@@ -375,8 +413,39 @@ impl App {
             return true;
         }
 
-        // 1B. Popup flotante de autocompletado o hover LSP
-        if let Some(popup) = &self.lsp.completion {
+        // 1B. Diálogo Rename (`F2`), Popup Code Actions (`Ctrl+.`), Autocompletado, Signature o Hover LSP
+        if let Some(rename) = &self.lsp.rename_prompt {
+            let rect = rename_prompt_rect(&layout, &renderer.text, &self.theme, &self.editor, rename);
+            if !rect.contains(px, py) {
+                self.lsp.rename_prompt = None;
+                return true;
+            }
+            return true;
+        }
+
+        if let Some(ca) = &self.lsp.code_actions {
+            if let Some(rect) =
+                code_action_popup_rect(&layout, &renderer.text, &self.theme, &self.editor, ca)
+            {
+                if rect.contains(px, py) {
+                    let pad = (8.0 * layout.scale).round();
+                    let row_h = (self.theme.small_line_height * layout.scale).round().max(1.0);
+                    let list_top = rect.y + pad + row_h;
+                    if py >= list_top {
+                        let clicked_row = ((py - list_top) / row_h).floor() as usize;
+                        if let Some(ca_mut) = &mut self.lsp.code_actions
+                            && clicked_row < ca_mut.actions.len()
+                        {
+                            ca_mut.selected = clicked_row;
+                            self.accept_lsp_code_action();
+                            return true;
+                        }
+                    }
+                    return true;
+                }
+            }
+            self.lsp.code_actions = None;
+        } else if let Some(popup) = &self.lsp.completion {
             if let Some(rect) =
                 completion_popup_rect(&layout, &renderer.text, &self.theme, &self.editor, popup)
             {
@@ -399,11 +468,30 @@ impl App {
                 }
             }
             self.lsp.dismiss_popups();
-        } else if self.lsp.hover.is_some() {
-            self.lsp.dismiss_popups();
+        } else if self.lsp.hover.is_some() || self.lsp.signature_help.is_some() {
+            self.lsp.hover = None;
+            self.lsp.signature_help = None;
         }
 
-        // 2. Barra superior (exclusivamente buscador Ctrl+F)
+        // 2. Barra superior (buscador Ctrl+F y reemplazo Ctrl+H)
+        if self.editor.search.replace_mode && layout.btn_replace_one.contains(px, py) {
+            self.focus = FocusTarget::Editor;
+            if self.editor.replace_current() {
+                self.notify_lsp_change();
+                self.editor.ensure_cursor_visible(vis_lines, vis_cols);
+            }
+            self.update_title();
+            return true;
+        }
+        if self.editor.search.replace_mode && layout.btn_replace_all.contains(px, py) {
+            self.focus = FocusTarget::Editor;
+            if self.editor.replace_all() > 0 {
+                self.notify_lsp_change();
+                self.editor.ensure_cursor_visible(vis_lines, vis_cols);
+            }
+            self.update_title();
+            return true;
+        }
         if layout.btn_search_prev.contains(px, py) {
             self.focus = FocusTarget::Editor;
             if !self.editor.search.query.is_empty() {
@@ -474,9 +562,7 @@ impl App {
             return true;
         }
         if layout.btn_save.contains(px, py) {
-            self.editor.save();
-            self.notify_lsp_save();
-            self.update_title();
+            self.save_document();
             return true;
         }
         if layout.btn_toggle_sidebar.contains(px, py) {
@@ -510,6 +596,14 @@ impl App {
         }
 
         // 4. Panel derecho: Terminal PTY
+        if self.terminal.can_switch_shell() && layout.btn_switch_shell.contains(px, py) {
+            self.editor.search.close();
+            let next_shell = self.terminal.cycle_shell();
+            self.editor.status_notice = Some(format!("Shell activo: {next_shell}"));
+            self.focus = FocusTarget::Terminal;
+            self.update_title();
+            return true;
+        }
         if layout.btn_clear_term.contains(px, py) {
             self.editor.search.close();
             self.terminal.clear_view_and_prompt();
@@ -520,6 +614,35 @@ impl App {
         if let Some(t_card) = layout.terminal_card {
             if t_card.contains(px, py) {
                 self.editor.search.close();
+                if layout.terminal_area.contains(px, py) {
+                    let t_lh = renderer.text.term_line_height.max(1.0);
+                    let t_cw = renderer.text.term_char_width.max(1.0);
+                    let row = ((py - layout.terminal_area.y) / t_lh).floor() as usize;
+                    let col = ((px - layout.terminal_area.x) / t_cw).floor() as usize;
+
+                    // `Ctrl+Clic` sobre una ruta (`src/main.rs:42:10`) la abre directo en el editor (#13)
+                    if self.modifiers.control_key() && !self.modifiers.alt_key() {
+                        if let Some(link) = self.terminal.link_at(row, col, &self.explorer.root) {
+                            let target_line = link.line.unwrap_or(1).saturating_sub(1);
+                            let target_col = link.col.unwrap_or(1).saturating_sub(1);
+                            let display_name = link
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            self.open_file_at(link.path, target_line, target_col);
+                            self.editor.status_notice = Some(format!(
+                                "Abierto desde terminal: {display_name}:{}",
+                                target_line + 1
+                            ));
+                            return true;
+                        }
+                    }
+
+                    // Iniciar selección con ratón en la terminal (#13)
+                    self.terminal.start_selection(row, col);
+                    self.dragging_terminal = true;
+                }
                 self.focus = FocusTarget::Terminal;
                 if !self.terminal.alive {
                     self.terminal.restart();
@@ -621,6 +744,14 @@ impl App {
                 self.welcome.scroll_by(lines, visible_rows);
             }
             AppScreen::Editor => {
+                if let Some(gs) = &mut self.global_search {
+                    if lines > 0 {
+                        gs.move_down();
+                    } else {
+                        gs.move_up();
+                    }
+                    return;
+                }
                 if let Some(modal) = &mut self.lsp_modal {
                     if !modal.editing_command {
                         if lines > 0 {
@@ -673,6 +804,21 @@ impl App {
         }
     }
 
+    /// Actualiza la selección con ratón dentro de la terminal al arrastrar el puntero (#13).
+    pub fn update_terminal_selection_from_pixel(&mut self, px: f32, py: f32) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let layout = renderer.editor_layout(&self.theme, &self.editor);
+        let t_lh = renderer.text.term_line_height.max(1.0);
+        let t_cw = renderer.text.term_char_width.max(1.0);
+        let rel_y = (py - layout.terminal_area.y).max(0.0);
+        let rel_x = (px - layout.terminal_area.x).max(0.0);
+        let row = ((rel_y / t_lh).floor() as usize).min(self.terminal.rows.saturating_sub(1));
+        let col = ((rel_x / t_cw).floor() as usize).min(self.terminal.cols.saturating_sub(1));
+        self.terminal.update_selection(row, col);
+    }
+
     /// Coloca el cursor del editor en la línea y columna correspondientes al píxel `(px, py)`.
     pub fn place_cursor_from_pixel(&mut self, px: f32, py: f32, extend: bool) {
         let Some(renderer) = &self.renderer else {
@@ -684,11 +830,29 @@ impl App {
 
         let rel_y = (py - layout.code_area.y).max(0.0);
         let row = (rel_y / line_h).floor() as usize;
-        let target_line =
-            (self.editor.scroll_y + row).min(self.editor.total_lines().saturating_sub(1));
-
         let rel_x = (px - layout.code_area.x).max(0.0);
-        let vis_col = self.editor.scroll_x + (rel_x / char_w).round() as usize;
+
+        let (target_line, vis_col) = if self.editor.word_wrap {
+            let vis_lines = renderer.text.visible_code_lines(&layout);
+            let vis_cols = renderer.text.visible_code_cols(&layout);
+            let wrows =
+                self.editor
+                    .visible_wrapped_rows(vis_lines, vis_cols, self.theme.tab_width);
+            if let Some(wr) = wrows.get(row).or_else(|| wrows.last()) {
+                (wr.logical_line, wr.vis_start + (rel_x / char_w).round() as usize)
+            } else {
+                (
+                    (self.editor.scroll_y + row).min(self.editor.total_lines().saturating_sub(1)),
+                    (rel_x / char_w).round() as usize,
+                )
+            }
+        } else {
+            (
+                (self.editor.scroll_y + row).min(self.editor.total_lines().saturating_sub(1)),
+                self.editor.scroll_x + (rel_x / char_w).round() as usize,
+            )
+        };
+
         let raw_line = self.editor.line_string(target_line);
         let char_col = char_col_for_visual_col(&raw_line, vis_col, self.theme.tab_width);
 

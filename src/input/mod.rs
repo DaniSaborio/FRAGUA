@@ -37,8 +37,20 @@ pub enum InputOutcome {
     CloseFinder,
     /// Abrir un archivo concreto seleccionado desde `Ctrl+P`.
     OpenFile(PathBuf),
-    /// El documento actual se guardó en disco (`Ctrl+S`).
-    Saved,
+    /// Abrir el buscador global de texto en proyecto (`Ctrl+Shift+F`).
+    OpenGlobalSearch,
+    /// Cerrar el buscador global (`Esc`).
+    CloseGlobalSearch,
+    /// Abrir una coincidencia del buscador global en `(path, line, col)`.
+    OpenGlobalSearchMatch {
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    },
+    /// Solicitud de guardado (`Ctrl+S`), respetando Format-on-Save si está activo.
+    SaveRequested,
+    /// Copiar la selección activa de la terminal al portapapeles (`Ctrl+Shift+C`).
+    TerminalCopySelection,
     /// Solicitar autocompletado LSP (`Ctrl+Space`).
     LspTriggerCompletion,
     /// Aceptar la sugerencia seleccionada del popup de autocompletado (`Enter` / `Tab`).
@@ -49,6 +61,18 @@ pub enum InputOutcome {
     LspGotoDefinition,
     /// Regresar a la ubicación anterior tras un salto de definición (`Alt+Backspace`).
     LspJumpBack,
+    /// Solicitar acciones rápidas LSP (`Ctrl+.`).
+    LspCodeAction,
+    /// Aplicar la acción rápida seleccionada en el popup LSP.
+    LspAcceptCodeAction,
+    /// Abrir el diálogo para renombrar el símbolo bajo el cursor (`F2`).
+    LspStartRename,
+    /// Enviar el nuevo nombre al servidor LSP para ejecutar `textDocument/rename`.
+    LspSubmitRename,
+    /// Formatear el documento actual vía LSP (`Alt+Shift+F`).
+    LspFormatDocument,
+    /// Solicitar ayuda de firma (`Ctrl+Shift+Space`).
+    LspSignatureHelp,
     /// Saltar al siguiente diagnóstico LSP (`F8`).
     LspNextDiagnostic,
     /// Saltar al diagnóstico LSP anterior (`Shift+F8`).

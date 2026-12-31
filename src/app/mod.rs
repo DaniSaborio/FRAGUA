@@ -25,18 +25,18 @@ use winit::window::{Window, WindowId};
 use crate::app::mouse::HoverTarget;
 use crate::app::welcome::WelcomeState;
 use crate::diagnostics::{SyntaxDiagnostics, adjacent_diagnostic, merge_diagnostics};
-use crate::editor::EditorState;
+use crate::editor::{EditorState, apply_lsp_text_edits_to_string};
 use crate::input::{
     FocusTarget, InputOutcome, WelcomeOutcome, handle_editor_key_event, handle_welcome_key_event,
 };
 use crate::lsp::client::LspServerKind;
-use crate::lsp::protocol::LspLocation;
-use crate::lsp::{LspAction, LspManager, LspServerModal, LspStatusState};
+use crate::lsp::protocol::{LspLocation, LspWorkspaceEdit};
+use crate::lsp::{LspAction, LspManager, LspServerModal, LspStatusState, RenamePrompt};
 use crate::renderer::{Renderer, UI_ZOOM_STEP};
 use crate::renderer::welcome_scene::welcome_visible_project_rows;
 use crate::terminal::TerminalState;
 use crate::ui::Theme;
-use crate::workspace::{AppEvent, FuzzyFinder, WorkspaceExplorer};
+use crate::workspace::{AppEvent, FuzzyFinder, GlobalSearch, WorkspaceExplorer};
 
 /// Pantalla actualmente visible en la ventana.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +60,7 @@ pub struct App {
     pub(crate) terminal: TerminalState,
     pub(crate) explorer: WorkspaceExplorer,
     pub(crate) finder: Option<FuzzyFinder>,
+    pub(crate) global_search: Option<GlobalSearch>,
     pub(crate) lsp: LspManager,
     pub(crate) lsp_modal: Option<LspServerModal>,
     pub(crate) syntax_diagnostics: SyntaxDiagnostics,
@@ -69,6 +70,7 @@ pub struct App {
     pub(crate) mouse_pos: PhysicalPosition<f64>,
     pub(crate) last_hover: HoverTarget,
     pub(crate) dragging_code: bool,
+    pub(crate) dragging_terminal: bool,
     pub(crate) transparent: bool,
 }
 
@@ -82,6 +84,7 @@ impl App {
         cli_path: Option<PathBuf>,
         cwd: PathBuf,
         transparent: bool,
+        shell_override: Option<String>,
     ) -> Self {
         let theme = Theme::dark(transparent);
         let (screen, has_editor_session, initial_file, workspace_root) = match cli_path {
@@ -126,6 +129,7 @@ impl App {
             56,
             26,
             auto_spawn_term,
+            shell_override.as_deref(),
             move || {
                 let _ = wake_term.send_event(AppEvent::TerminalOutput);
             },
@@ -155,6 +159,7 @@ impl App {
             terminal,
             explorer,
             finder: None,
+            global_search: None,
             lsp,
             lsp_modal: None,
             syntax_diagnostics: SyntaxDiagnostics::new(),
@@ -164,6 +169,7 @@ impl App {
             mouse_pos: PhysicalPosition::new(0.0, 0.0),
             last_hover: HoverTarget::None,
             dragging_code: false,
+            dragging_terminal: false,
             transparent,
         };
         if app.screen == AppScreen::Editor {
@@ -309,11 +315,13 @@ impl App {
     /// Muestra la pantalla de bienvenida para abrir otro proyecto o archivo.
     pub fn show_welcome(&mut self) {
         self.close_finder();
+        self.close_global_search();
         self.close_lsp_manager();
         self.lsp.dismiss_popups();
         self.editor.search.close();
         self.screen = AppScreen::Welcome;
         self.dragging_code = false;
+        self.dragging_terminal = false;
         self.last_hover = HoverTarget::None;
         self.welcome.status_message = None;
         self.update_title();
@@ -322,6 +330,7 @@ impl App {
     /// Actualiza el explorador lateral, reinicia la terminal integrada y cambia el workspace LSP.
     fn switch_workspace(&mut self, root: PathBuf) {
         self.close_finder();
+        self.close_global_search();
         self.close_lsp_manager();
         self.jump_stack.clear();
         let wake_explorer = self.proxy.clone();
@@ -341,6 +350,7 @@ impl App {
     }
 
     pub fn open_finder(&mut self) {
+        self.close_global_search();
         self.close_lsp_manager();
         let wake_proxy = self.proxy.clone();
         let root = self.explorer.root.clone();
@@ -354,10 +364,64 @@ impl App {
         self.finder = None;
     }
 
+    /// Abre el buscador global de texto en todo el proyecto (`Ctrl+Shift+F`).
+    pub fn open_global_search(&mut self) {
+        self.close_finder();
+        self.close_lsp_manager();
+        self.lsp.dismiss_popups();
+        self.editor.search.close();
+        let initial = self
+            .editor
+            .selected_text()
+            .filter(|s| !s.is_empty() && !s.contains('\n'));
+        let wake_proxy = self.proxy.clone();
+        let root = self.explorer.root.clone();
+        self.global_search = Some(GlobalSearch::open(root, initial, move || {
+            let _ = wake_proxy.send_event(AppEvent::GlobalSearchUpdated);
+        }));
+    }
+
+    pub fn close_global_search(&mut self) {
+        self.global_search = None;
+    }
+
+    /// Abre `path` (si no es el archivo ya activo) y mueve el cursor a `(line, col)` 0-based.
+    pub fn open_file_at(&mut self, path: PathBuf, line: usize, col: usize) {
+        let target = fs::canonicalize(&path).unwrap_or(path);
+        let same_file = self
+            .editor
+            .file_path
+            .as_deref()
+            .is_some_and(|p| p == target.as_path());
+        if !same_file {
+            self.editor.open_file(target.clone());
+            self.explorer.reveal_path(&target);
+            self.sync_lsp_open();
+            self.refresh_diagnostics();
+        }
+        self.editor.set_cursor_at_line_col(line, col, false);
+        self.focus = FocusTarget::Editor;
+        self.ensure_editor_cursor_visible();
+        self.update_title();
+    }
+
+    /// Copia al portapapeles el texto seleccionado con ratón en la terminal ForgeSH (`Ctrl+Shift+C`).
+    pub fn copy_terminal_selection(&mut self) {
+        if let Some(txt) = self.terminal.selected_text() {
+            if self.editor.set_clipboard_text(txt) {
+                self.terminal.clear_selection();
+                self.editor.status_notice = Some("Copiado desde terminal".into());
+            }
+        } else {
+            self.editor.status_notice = Some("Sin texto seleccionado en terminal".into());
+        }
+    }
+
     // ─── Gestor Interactivo de Servidores LSP (Ctrl+L) ───────────────────────
 
     pub fn open_lsp_manager(&mut self) {
         self.close_finder();
+        self.close_global_search();
         self.editor.search.close();
         self.lsp.dismiss_popups();
         self.lsp.ensure_detected_catalog();
@@ -565,19 +629,171 @@ impl App {
         let (line, col, utf16_col) = self.editor.cursor_utf16_position();
         let (_, prefix) = self.editor.word_prefix_at_cursor();
 
-        if self.lsp.completion.is_some() {
-            if let Some(txt) = &inserted {
-                if self.lsp.should_auto_trigger_completion(txt) {
-                    self.lsp.request_completion(line, col, utf16_col, prefix);
-                    return;
-                }
-            }
-            self.lsp.update_completion_filter(line, col, prefix);
-        } else if let Some(txt) = &inserted {
-            if self.lsp.should_auto_trigger_completion(txt) {
-                self.lsp.request_completion(line, col, utf16_col, prefix);
+        if let Some(txt) = &inserted {
+            if txt.contains(')') {
+                self.lsp.signature_help = None;
+            } else if self.lsp.should_auto_trigger_signature_help(txt) {
+                self.lsp.request_signature_help(line, col, utf16_col);
             }
         }
+
+        if self.lsp.completion.is_some() {
+            if let Some(txt) = &inserted
+                && self.lsp.should_auto_trigger_completion(txt)
+            {
+                self.lsp.request_completion(line, col, utf16_col, prefix);
+                return;
+            }
+            self.lsp.update_completion_filter(line, col, prefix);
+        } else if let Some(txt) = &inserted
+            && self.lsp.should_auto_trigger_completion(txt)
+        {
+            self.lsp.request_completion(line, col, utf16_col, prefix);
+        }
+    }
+
+    /// Guarda el documento actual, ejecutando formateo LSP previo si `format_on_save` está activo.
+    pub fn save_document(&mut self) {
+        if self.editor.format_on_save
+            && self.editor.file_path.is_some()
+            && self.lsp.is_open_doc_ready()
+            && self.lsp.request_formatting(self.theme.tab_width, true)
+        {
+            self.editor.status_notice = Some("Formateando y guardando…".into());
+            return;
+        }
+        self.editor.save();
+        self.notify_lsp_save();
+        self.update_title();
+    }
+
+    /// Solicita acciones rápidas LSP (`Ctrl+.`).
+    pub fn trigger_lsp_code_action(&mut self) {
+        let (sl, sc, su, el, eu) = self.editor.selection_or_cursor_utf16_range();
+        if !self.lsp.request_code_action(sl, sc, su, el, eu) {
+            self.set_lsp_unavailable_notice();
+        }
+    }
+
+    /// Aplica la acción rápida seleccionada en el popup LSP.
+    pub fn accept_lsp_code_action(&mut self) {
+        let selected = self
+            .lsp
+            .code_actions
+            .as_ref()
+            .and_then(|p| p.selected_action().cloned());
+        self.lsp.code_actions = None;
+        if let Some(action) = selected {
+            if let Some(edit) = action.edit {
+                self.apply_workspace_edit(edit, format!("Aplicado: {}", action.title));
+            } else {
+                self.editor.status_notice = Some(format!("Acción sin edición directa: {}", action.title));
+            }
+        }
+    }
+
+    /// Abre el diálogo compacto de renombrado de símbolo (`F2`).
+    pub fn start_lsp_rename(&mut self) {
+        if !self.lsp.is_open_doc_ready() {
+            self.set_lsp_unavailable_notice();
+            return;
+        }
+        let symbol = self.editor.word_at_cursor();
+        if symbol.is_empty() {
+            self.editor.status_notice = Some("Coloca el cursor sobre un símbolo para renombrar".into());
+            return;
+        }
+        let (line, _, utf16_col) = self.editor.cursor_utf16_position();
+        self.lsp.dismiss_popups();
+        self.lsp.rename_prompt = Some(RenamePrompt {
+            original: symbol.clone(),
+            input: symbol,
+            line,
+            utf16_col,
+        });
+    }
+
+    /// Envía la petición `textDocument/rename` con el nuevo nombre escrito en el diálogo `F2`.
+    pub fn submit_lsp_rename(&mut self) {
+        let Some(prompt) = self.lsp.rename_prompt.take() else {
+            return;
+        };
+        let new_name = prompt.input.trim().to_string();
+        if new_name.is_empty() || new_name == prompt.original {
+            self.editor.status_notice = Some("Renombrado cancelado".into());
+            return;
+        }
+        if !self.lsp.request_rename(prompt.line, prompt.utf16_col, new_name) {
+            self.set_lsp_unavailable_notice();
+        }
+    }
+
+    /// Solicita formateo del documento activo vía LSP (`Alt+Shift+F`).
+    pub fn trigger_lsp_formatting(&mut self, save_after: bool) {
+        if !self.lsp.request_formatting(self.theme.tab_width, save_after) {
+            if save_after {
+                self.editor.save();
+                self.notify_lsp_save();
+                self.update_title();
+            } else {
+                self.set_lsp_unavailable_notice();
+            }
+        }
+    }
+
+    /// Solicita ayuda de firma (`Ctrl+Shift+Space`).
+    pub fn trigger_lsp_signature_help(&mut self) {
+        let (line, col, utf16_col) = self.editor.cursor_utf16_position();
+        if !self.lsp.request_signature_help(line, col, utf16_col) {
+            self.set_lsp_unavailable_notice();
+        }
+    }
+
+    /// Aplica un [`LspWorkspaceEdit`] sobre el buffer activo y sobre otros archivos del proyecto.
+    pub fn apply_workspace_edit(&mut self, edit: LspWorkspaceEdit, label: String) {
+        let active_canon = self
+            .editor
+            .file_path
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+        let mut total_edits = 0usize;
+        let mut files_touched = 0usize;
+        let mut modified_current = false;
+
+        for (path, edits) in edit.changes {
+            if edits.is_empty() {
+                continue;
+            }
+            let target_canon = fs::canonicalize(&path).unwrap_or(path);
+            if active_canon.as_deref() == Some(target_canon.as_path()) {
+                let n = self.editor.apply_lsp_text_edits(&edits);
+                if n > 0 {
+                    total_edits += n;
+                    files_touched += 1;
+                    modified_current = true;
+                }
+            } else if let Ok(content) = fs::read_to_string(&target_canon) {
+                let updated = apply_lsp_text_edits_to_string(&content, &edits);
+                if updated != content && fs::write(&target_canon, updated).is_ok() {
+                    total_edits += edits.len();
+                    files_touched += 1;
+                }
+            }
+        }
+
+        if modified_current {
+            self.notify_lsp_change();
+            self.ensure_editor_cursor_visible();
+        }
+        self.editor.status_notice = Some(if files_touched > 1 {
+            format!("{label} ({total_edits} cambios en {files_touched} archivos)")
+        } else if total_edits > 0 {
+            format!("{label} ({total_edits} cambios)")
+        } else {
+            format!("{label} (sin cambios)")
+        });
+        self.update_title();
     }
 
     /// Notifica `didSave` al servidor LSP tras guardar en disco.
@@ -720,6 +936,34 @@ impl App {
                     self.jump_to_lsp_location(loc);
                     needs_redraw = true;
                 }
+                LspAction::ApplyWorkspaceEdit { edit, label } => {
+                    self.apply_workspace_edit(edit, label);
+                    needs_redraw = true;
+                }
+                LspAction::ApplyFormatting { edits, save_after } => {
+                    let applied = self.editor.apply_lsp_text_edits(&edits);
+                    if applied > 0 {
+                        self.notify_lsp_change();
+                        self.ensure_editor_cursor_visible();
+                    }
+                    if save_after {
+                        self.editor.save();
+                        self.notify_lsp_save();
+                        self.editor.status_notice = Some(if applied > 0 {
+                            "Formateado y guardado".into()
+                        } else {
+                            "Guardado".into()
+                        });
+                    } else {
+                        self.editor.status_notice = Some(if applied > 0 {
+                            format!("Documento formateado ({applied} cambios)")
+                        } else {
+                            "El documento ya estaba formateado".into()
+                        });
+                    }
+                    self.update_title();
+                    needs_redraw = true;
+                }
                 LspAction::Notice(msg) => {
                     self.editor.status_notice = Some(msg);
                     needs_redraw = true;
@@ -825,10 +1069,17 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::FinderUpdated => {
-                if let Some(f) = &mut self.finder {
-                    if f.poll() {
-                        self.request_redraw();
-                    }
+                if let Some(f) = &mut self.finder
+                    && f.poll()
+                {
+                    self.request_redraw();
+                }
+            }
+            AppEvent::GlobalSearchUpdated => {
+                if let Some(gs) = &mut self.global_search
+                    && gs.poll()
+                {
+                    self.request_redraw();
                 }
             }
             AppEvent::WorkspaceUpdated => {
@@ -895,7 +1146,11 @@ impl ApplicationHandler<AppEvent> for App {
             }
 
             WindowEvent::ModifiersChanged(mods) => {
+                let prev_ctrl = self.modifiers.control_key();
                 self.modifiers = mods.state();
+                if self.screen == AppScreen::Editor && prev_ctrl != self.modifiers.control_key() {
+                    self.request_redraw();
+                }
             }
 
             WindowEvent::CursorMoved { position, .. } => {
@@ -905,9 +1160,19 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.dragging_code && self.screen == AppScreen::Editor {
                     self.place_cursor_from_pixel(px, py, true);
                     self.request_redraw();
+                } else if self.dragging_terminal && self.screen == AppScreen::Editor {
+                    self.update_terminal_selection_from_pixel(px, py);
+                    self.request_redraw();
                 } else {
                     let next_hover = self.compute_hover_target(px, py);
-                    if next_hover != self.last_hover {
+                    let ctrl_in_term = self.screen == AppScreen::Editor
+                        && self.modifiers.control_key()
+                        && self.renderer.as_ref().is_some_and(|r| {
+                            r.editor_layout(&self.theme, &self.editor)
+                                .terminal_area
+                                .contains(px, py)
+                        });
+                    if next_hover != self.last_hover || ctrl_in_term {
                         self.last_hover = next_hover;
                         self.request_redraw();
                     }
@@ -935,6 +1200,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 } else {
                     self.dragging_code = false;
+                    self.dragging_terminal = false;
                 }
             }
 
@@ -1027,6 +1293,7 @@ impl ApplicationHandler<AppEvent> for App {
                         &mut self.editor,
                         &mut self.terminal,
                         &mut self.finder,
+                        &mut self.global_search,
                         &mut self.lsp,
                         &mut self.lsp_modal,
                         vis_lines,
@@ -1043,9 +1310,12 @@ impl ApplicationHandler<AppEvent> for App {
                             self.update_title();
                             self.request_redraw();
                         }
-                        InputOutcome::Saved => {
-                            self.notify_lsp_save();
-                            self.update_title();
+                        InputOutcome::SaveRequested => {
+                            self.save_document();
+                            self.request_redraw();
+                        }
+                        InputOutcome::TerminalCopySelection => {
+                            self.copy_terminal_selection();
                             self.request_redraw();
                         }
                         InputOutcome::LayoutChanged => {
@@ -1063,12 +1333,20 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         InputOutcome::OpenFile(path) => {
                             self.close_finder();
-                            self.editor.open_file(path.clone());
-                            self.explorer.reveal_path(&path);
-                            self.sync_lsp_open();
-                            self.refresh_diagnostics();
-                            self.focus = FocusTarget::Editor;
-                            self.update_title();
+                            self.open_file_at(path, 0, 0);
+                            self.request_redraw();
+                        }
+                        InputOutcome::OpenGlobalSearch => {
+                            self.open_global_search();
+                            self.request_redraw();
+                        }
+                        InputOutcome::CloseGlobalSearch => {
+                            self.close_global_search();
+                            self.request_redraw();
+                        }
+                        InputOutcome::OpenGlobalSearchMatch { path, line, col } => {
+                            self.close_global_search();
+                            self.open_file_at(path, line, col);
                             self.request_redraw();
                         }
                         InputOutcome::LspTriggerCompletion => {
@@ -1090,6 +1368,30 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         InputOutcome::LspJumpBack => {
                             self.jump_back_from_definition();
+                            self.request_redraw();
+                        }
+                        InputOutcome::LspCodeAction => {
+                            self.trigger_lsp_code_action();
+                            self.request_redraw();
+                        }
+                        InputOutcome::LspAcceptCodeAction => {
+                            self.accept_lsp_code_action();
+                            self.request_redraw();
+                        }
+                        InputOutcome::LspStartRename => {
+                            self.start_lsp_rename();
+                            self.request_redraw();
+                        }
+                        InputOutcome::LspSubmitRename => {
+                            self.submit_lsp_rename();
+                            self.request_redraw();
+                        }
+                        InputOutcome::LspFormatDocument => {
+                            self.trigger_lsp_formatting(false);
+                            self.request_redraw();
+                        }
+                        InputOutcome::LspSignatureHelp => {
+                            self.trigger_lsp_signature_help();
                             self.request_redraw();
                         }
                         InputOutcome::LspNextDiagnostic => {
@@ -1179,6 +1481,9 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(f) = &mut self.finder {
                     f.poll();
                 }
+                if let Some(gs) = &mut self.global_search {
+                    gs.poll();
+                }
                 self.explorer.poll();
                 self.terminal.poll();
                 self.process_lsp_events();
@@ -1199,10 +1504,12 @@ impl ApplicationHandler<AppEvent> for App {
                                 &self.theme,
                                 self.focus,
                                 hover,
+                                self.modifiers.control_key(),
                                 &self.editor,
                                 &self.terminal,
                                 &self.explorer,
                                 self.finder.as_ref(),
+                                self.global_search.as_ref(),
                                 &self.lsp,
                                 self.lsp_modal.as_ref(),
                             );

@@ -20,7 +20,7 @@ Al ejecutar `fragua` sin argumentos se abre la pantalla de bienvenida centrada:
   - Editor respaldado por `ropey::Rope`, *viewport culling* estricto, números de línea, selección GPU, resaltado de coincidencias y sintaxis al vuelo con `tree-sitter-highlight`.
   - **Error Advice en vivo**: detección instantánea de errores de sintaxis (`tree-sitter` en memoria para los 11 lenguajes, incluso sin servidor LSP instalado) combinada con diagnósticos LSP, subrayados, marcadores en gutter, texto inline al final de línea (*Error Lens*) y banner contextual de consejos con navegación `↑`/`↓` (`F8` / `Shift+F8`).
 - **Panel derecho (opcional, `Ctrl+Shift+T`)**:
-  - **Terminal a altura completa**: PTY Linux nativo (`posix_openpt` + `TIOCSWINSZ`), colores ANSI 16/256/Truecolor, pantalla alterna (`?1049h`), UTF-8 en streaming, scrollback de 2000 líneas, logotipo de arranque **ForgeSH** y botón `[Limpiar]`.
+  - **Terminal a altura completa**: PTY Linux nativo (`posix_openpt` + `TIOCSWINSZ`), soporte completo para **Fish** como shell principal (priorizando `fish` si está instalado, configurable con `--shell` / `FRAGUA_SHELL` y botón `[Shell ⇄]` en vivo), colores ANSI 16/256/Truecolor, pantalla alterna (`?1049h`), UTF-8 en streaming, scrollback de 2000 líneas, logotipo de arranque **ForgeSH** y botón `[Limpiar]`.
 - **Barra inferior** (concentra toda la información de estado y controles):
   - Izquierda: botón `[Inicio]` + indicador clicable de foco (`● Editor` ↔ `❯ Terminal`).
   - Centro: nombre de archivo, estado (`● Modificado` / `● Guardado`), lenguaje, ruta/avisos y botones `[LSP]`, `[Abrir]` y `[Guardar]`.
@@ -96,17 +96,17 @@ src/
 | **Terminal PTY, secuencias ANSI o banner de inicio** | `src/terminal/mod.rs`, `src/terminal/pty.rs`, `src/terminal/ansi.rs`, `src/terminal/banner.rs` |
 | **Dependencias, backends GPU o perfil de tamaño release** | `Cargo.toml` |
 
-## Descarga e Instalación (`v1.0.0`)
+## Descarga e Instalación (`v1.1.0`)
 
 Puedes descargar el binario nativo precompilado para **Linux `x86_64`** (sin dependencias de runtime extra, solo driver GPU Vulkan) desde la sección de Releases del repositorio:
 
-- **Última versión:** [GitHub Releases (`v1.0.0`)](https://github.com/DaniSaborio/FRAGUA/releases/latest)
+- **Última versión:** [GitHub Releases (`v1.1.0`)](https://github.com/DaniSaborio/FRAGUA/releases/latest)
 
 ```bash
-# Descargar y extraer la release v1.0.0 (Linux x86_64)
-curl -LO https://github.com/DaniSaborio/FRAGUA/releases/download/v1.0.0/fragua-v1.0.0-linux-x86_64.tar.xz
-tar -xf fragua-v1.0.0-linux-x86_64.tar.xz
-cd fragua-v1.0.0-linux-x86_64
+# Descargar y extraer la release v1.1.0 (Linux x86_64)
+curl -LO https://github.com/DaniSaborio/FRAGUA/releases/download/v1.1.0/fragua-v1.1.0-linux-x86_64.tar.xz
+tar -xf fragua-v1.1.0-linux-x86_64.tar.xz
+cd fragua-v1.1.0-linux-x86_64
 ./fragua
 
 # (Opcional) Instalarlo en tu PATH local
@@ -130,6 +130,11 @@ cargo build --release
 
 # Modo con transparencia opcional (compositores Wayland/X11 compatibles)
 ./target/release/fragua --transparent
+
+# Elegir un shell explícito para la terminal integrada (por defecto prioriza fish si está instalado)
+./target/release/fragua --shell fish
+./target/release/fragua --shell bash
+FRAGUA_SHELL=/usr/bin/fish ./target/release/fragua
 ```
 
 ## Atajos de Teclado
@@ -137,18 +142,22 @@ cargo build --release
 | Atajo | Acción |
 | --- | --- |
 | `Ctrl+Shift+O` | Abrir la pantalla de bienvenida (o clic en `[Inicio]`) |
-| `Ctrl+F` | Enfocar el buscador de código superior (`Enter` siguiente, `Shift+Enter` anterior) |
+| `Ctrl+F` / `Ctrl+H` | Buscar / Buscar y Reemplazar en archivo (`Tab` alternar campo, `Enter` siguiente/reemplazar, `Ctrl+Enter` reemplazar todo) |
+| `Ctrl+Shift+F` | Búsqueda global de texto en todo el proyecto (sin caché en disco) |
 | `Ctrl+P` | Buscador *fuzzy* de archivos del proyecto (`ignore` + `nucleo-matcher`) |
+| `Alt+Z` | Activar / desactivar **Word Wrap** (ajuste de líneas largas) |
 | `Ctrl+\`` o `Alt+←` / `Alt+→` | Cambiar foco entre el **Editor** y la **Terminal** |
 | `Ctrl+B` / `Ctrl+Shift+B` | Mostrar / ocultar el panel izquierdo de archivos |
 | `Ctrl+Shift+T` | Mostrar / ocultar el panel derecho de terminal |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Acercar, alejar o restaurar el zoom global de la GUI |
-| `Ctrl+S` | Guardar archivo en disco |
+| `Ctrl+S` | Guardar archivo en disco (formatea antes si *Format-on-Save* está activo) |
+| `Alt+Shift+F` / `Alt+Shift+S` | Formatear documento vía LSP / alternar **Format-on-Save** |
 | `Ctrl+Z` / `Ctrl+Y` | Deshacer / Rehacer (también `Ctrl+Shift+Z`) |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar / Cortar / Pegar (`Ctrl+Shift+V` pega en terminal; `Ctrl+C` en terminal envía `SIGINT`) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar / Cortar / Pegar (`Ctrl+Shift+C` copia selección en terminal, `Ctrl+Shift+V` pega, `Ctrl+Clic` abre `archivo:linea:col` desde la terminal) |
 | `Shift+PgUp` / `Shift+PgDn` | Navegar historial de la terminal (o rueda del ratón sobre la terminal) |
 | `Ctrl+A` | Seleccionar todo en el editor |
-| `Ctrl+Space` | Autocompletado LSP (`Enter`/`Tab` aceptar, `↑`/`↓` navegar, `Esc` cerrar) |
+| `Ctrl+Space` / `Ctrl+Shift+Space` | Autocompletado LSP / **Signature Help** (también automático al escribir `(` o `,`) |
+| `Ctrl+.` / `F2` | **Code Actions** (quick fixes LSP) / **Renombrar símbolo** en proyecto |
 | `Ctrl+K` | Documentación flotante (*hover*) LSP bajo el cursor |
 | `F12` o `Ctrl+Clic` | Ir a definición LSP (`Alt+Backspace` volver) |
 | `F8` / `Shift+F8` | Saltar al siguiente / anterior diagnóstico LSP |

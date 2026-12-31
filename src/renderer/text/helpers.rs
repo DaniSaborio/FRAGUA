@@ -242,6 +242,61 @@ pub fn append_scrolled_line_spans(
     }
 }
 
+/// Añade a `out` los segmentos coloreados de una ventana `[start_col, end_col)` de `line` (Word Wrap).
+pub fn append_windowed_line_spans(
+    line: &str,
+    spans: &[HighlightSpan],
+    start_col: usize,
+    end_col: usize,
+    default_color: Rgba8,
+    out: &mut Vec<(String, Rgba8)>,
+) {
+    if start_col >= end_col {
+        return;
+    }
+    let start_byte = match line.char_indices().nth(start_col) {
+        Some((b, _)) => b,
+        None => return,
+    };
+    let end_byte = line
+        .char_indices()
+        .nth(end_col)
+        .map(|(b, _)| b)
+        .unwrap_or(line.len());
+    if start_byte >= end_byte {
+        return;
+    }
+
+    let mut cursor = start_byte;
+    for span in spans {
+        if span.range.end <= cursor {
+            continue;
+        }
+        if span.range.start >= end_byte {
+            break;
+        }
+        let s = span.range.start.max(cursor).min(end_byte);
+        let e = span.range.end.min(end_byte);
+        if s > cursor
+            && let Some(seg) = line.get(cursor..s)
+        {
+            out.push((seg.to_string(), default_color));
+        }
+        if e > s {
+            if let Some(seg) = line.get(s..e) {
+                out.push((seg.to_string(), span.color));
+            }
+            cursor = e;
+        }
+    }
+
+    if cursor < end_byte
+        && let Some(seg) = line.get(cursor..end_byte)
+    {
+        out.push((seg.to_string(), default_color));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

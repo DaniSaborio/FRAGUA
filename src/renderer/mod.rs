@@ -37,7 +37,7 @@ use crate::syntax::{Language, SyntaxEngine};
 use crate::terminal::TerminalState;
 use crate::ui::layout::{compute_editor_layout, compute_welcome_layout};
 use crate::ui::{EditorLayout, Theme, WelcomeLayout};
-use crate::workspace::{FuzzyFinder, WorkspaceExplorer};
+use crate::workspace::{FuzzyFinder, GlobalSearch, WorkspaceExplorer};
 
 /// Factor de zoom predeterminado de la GUI (aplicado sobre el DPI nativo del monitor).
 pub const DEFAULT_UI_ZOOM: f32 = 1.25;
@@ -253,10 +253,12 @@ impl Renderer {
         theme: &Theme,
         focus: FocusTarget,
         hover_pos: (f32, f32),
+        ctrl_held: bool,
         editor: &EditorState,
         terminal: &TerminalState,
         explorer: &WorkspaceExplorer,
         finder: Option<&FuzzyFinder>,
+        global_search: Option<&GlobalSearch>,
         lsp: &LspManager,
         lsp_modal: Option<&LspServerModal>,
     ) {
@@ -274,10 +276,12 @@ impl Renderer {
             theme,
             focus,
             hover_pos,
+            ctrl_held,
             editor,
             terminal,
             explorer,
             finder,
+            global_search,
             lsp,
             lsp_modal,
         );
@@ -293,6 +297,7 @@ impl Renderer {
             terminal,
             explorer,
             finder,
+            global_search,
             lsp,
             lsp_modal,
             &mut self.syntax,

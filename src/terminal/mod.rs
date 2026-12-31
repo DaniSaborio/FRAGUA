@@ -20,12 +20,26 @@ use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::terminal::banner::build_forgesh_banner;
-use crate::terminal::pty::{PtyProcess, detect_shell, spawn_pty};
+use crate::terminal::pty::{PtyProcess, detect_available_shells, detect_shell, spawn_pty};
 use crate::ui::Rgba8;
 
 pub use ansi::resolve_cell_colors;
 
 pub(crate) const MAX_SCROLLBACK: usize = 2000;
+
+/// Enlace clicable detectado en una fila de la terminal (`archivo.rs:42:10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLink {
+    pub path: PathBuf,
+    /// Línea 1-based si estaba presente en el enlace.
+    pub line: Option<usize>,
+    /// Columna 1-based si estaba presente en el enlace.
+    pub col: Option<usize>,
+    /// Columna inicial (0-based, inclusiva) en la fila visible de la terminal.
+    pub start_col: usize,
+    /// Columna final (0-based, exclusiva) en la fila visible de la terminal.
+    pub end_col: usize,
+}
 
 /// Celda individual en la cuadrícula de la terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +82,8 @@ pub(crate) enum ParserMode {
     Csi,
     Osc,
     OscEsc,
+    Dcs,
+    DcsEsc,
 }
 
 /// Estado completo de la terminal integrada (100% en memoria, sin archivos temporales).
@@ -81,7 +97,11 @@ pub struct TerminalState {
     pub shell_label: String,
     pub title: Option<String>,
     pub alive: bool,
+    /// Selección activa con ratón en coordenadas `(abs_line, col)`: `(anchor, end)`.
+    pub selection: Option<((usize, usize), (usize, usize))>,
 
+    shell_path: String,
+    available_shells: Vec<String>,
     workspace_root: PathBuf,
     wake: Arc<dyn Fn() + Send + Sync>,
     pty: Option<PtyProcess>,
@@ -117,6 +137,7 @@ impl TerminalState {
         cols: usize,
         rows: usize,
         auto_spawn: bool,
+        shell_override: Option<&str>,
         wake: F,
     ) -> Self
     where
@@ -124,12 +145,9 @@ impl TerminalState {
     {
         let cols = cols.max(16);
         let rows = rows.max(4);
-        let shell_path = detect_shell();
-        let shell_label = Path::new(&shell_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sh")
-            .to_ascii_uppercase();
+        let shell_path = detect_shell(shell_override);
+        let available_shells = detect_available_shells(&shell_path);
+        let shell_label = shell_label_for(&shell_path);
 
         let mut term = Self {
             cols,
@@ -141,6 +159,9 @@ impl TerminalState {
             shell_label,
             title: None,
             alive: false,
+            selection: None,
+            shell_path,
+            available_shells,
             workspace_root,
             wake: Arc::new(wake),
             pty: None,
@@ -181,11 +202,32 @@ impl TerminalState {
         self.restart();
     }
 
+    /// Indica si hay más de un shell instalado disponible para alternar en caliente.
+    pub fn can_switch_shell(&self) -> bool {
+        self.available_shells.len() > 1
+    }
+
+    /// Alterna al siguiente shell disponible (`FISH` → `BASH` → …) y reinicia el PTY.
+    pub fn cycle_shell(&mut self) -> String {
+        if self.available_shells.len() > 1 {
+            let cur = self
+                .available_shells
+                .iter()
+                .position(|s| s == &self.shell_path)
+                .unwrap_or(0);
+            let next = (cur + 1) % self.available_shells.len();
+            self.shell_path = self.available_shells[next].clone();
+            self.shell_label = shell_label_for(&self.shell_path);
+            self.restart();
+        }
+        self.shell_label.clone()
+    }
+
     fn spawn_shell(&mut self) {
         self.pty = None;
-        let shell_path = detect_shell();
+        self.shell_label = shell_label_for(&self.shell_path);
         match spawn_pty(
-            &shell_path,
+            &self.shell_path,
             &self.workspace_root,
             self.cols,
             self.rows,
@@ -198,7 +240,10 @@ impl TerminalState {
             }
             Err(err) => {
                 self.alive = false;
-                let msg = format!("\r\n[Terminal] Error iniciando PTY ({shell_path}): {err}\r\n");
+                let msg = format!(
+                    "\r\n[Terminal] Error iniciando PTY ({}): {err}\r\n",
+                    self.shell_path
+                );
                 self.feed_bytes(msg.as_bytes());
             }
         }
@@ -221,6 +266,7 @@ impl TerminalState {
         self.grid = vec![vec![TermCell::default(); self.cols]; self.rows];
         self.scrollback.clear();
         self.scroll_offset = 0;
+        self.selection = None;
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.pending_wrap = false;
@@ -334,6 +380,16 @@ impl TerminalState {
         }
     }
 
+    /// Responde a consultas VT100 del shell (`DA1`, `DSR`, `OSC 11`) sin alterar el scroll del usuario.
+    pub(crate) fn reply_pty(&mut self, bytes: &[u8]) {
+        if !self.alive {
+            return;
+        }
+        if let Some(pty) = &mut self.pty {
+            pty.write_all(bytes);
+        }
+    }
+
     /// Ejecuta un comando completo (seguido de `\r`), reiniciando el shell si estaba detenido.
     pub fn run_command(&mut self, cmd: &str) {
         if !self.alive {
@@ -409,6 +465,158 @@ impl TerminalState {
         }
     }
 
+    // ─── Selección con ratón y enlaces clicables (`Ctrl+Clic`) ───────────────
+
+    fn view_row_to_abs_line(&self, view_row: usize) -> usize {
+        if self.in_alt_screen {
+            view_row.min(self.rows.saturating_sub(1))
+        } else {
+            self.scrollback.len().saturating_sub(self.scroll_offset) + view_row
+        }
+    }
+
+    fn row_at_abs_line(&self, abs_line: usize) -> Option<&[TermCell]> {
+        if self.in_alt_screen {
+            return self.grid.get(abs_line).map(Vec::as_slice);
+        }
+        let sb_len = self.scrollback.len();
+        if abs_line < sb_len {
+            self.scrollback.get(abs_line).map(Vec::as_slice)
+        } else {
+            self.grid.get(abs_line - sb_len).map(Vec::as_slice)
+        }
+    }
+
+    pub fn start_selection(&mut self, view_row: usize, col: usize) {
+        let abs = self.view_row_to_abs_line(view_row);
+        let c = col.min(self.cols.saturating_sub(1));
+        self.selection = Some(((abs, c), (abs, c)));
+    }
+
+    pub fn update_selection(&mut self, view_row: usize, col: usize) {
+        let abs = self.view_row_to_abs_line(view_row);
+        let c = col.min(self.cols.saturating_sub(1));
+        if let Some((anchor, _)) = self.selection {
+            self.selection = Some((anchor, (abs, c)));
+        } else {
+            self.selection = Some(((abs, c), (abs, c)));
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.selection?;
+        if a == b {
+            return None;
+        }
+        if a <= b { Some((a, b)) } else { Some((b, a)) }
+    }
+
+    /// Devuelve el rango de columnas `[start, end)` seleccionado en `view_row` para dibujar en GPU.
+    pub fn selected_cols_for_view_row(&self, view_row: usize) -> Option<(usize, usize)> {
+        let ((s_line, s_col), (e_line, e_col)) = self.normalized_selection()?;
+        let abs = self.view_row_to_abs_line(view_row);
+        if abs < s_line || abs > e_line {
+            return None;
+        }
+        let c0 = if abs == s_line { s_col } else { 0 };
+        let c1 = if abs == e_line {
+            (e_col + 1).min(self.cols)
+        } else {
+            self.cols
+        };
+        (c1 > c0).then_some((c0, c1))
+    }
+
+    /// Extrae el texto actualmente seleccionado en la terminal (recortando espacios finales por línea).
+    pub fn selected_text(&self) -> Option<String> {
+        let ((s_line, s_col), (e_line, e_col)) = self.normalized_selection()?;
+        let mut lines = Vec::new();
+        for abs in s_line..=e_line {
+            let Some(cells) = self.row_at_abs_line(abs) else {
+                continue;
+            };
+            let c0 = if abs == s_line {
+                s_col.min(cells.len())
+            } else {
+                0
+            };
+            let c1 = if abs == e_line {
+                (e_col + 1).min(cells.len())
+            } else {
+                cells.len()
+            };
+            if c0 <= c1 {
+                let raw: String = cells[c0..c1].iter().map(|cell| cell.ch).collect();
+                lines.push(raw.trim_end().to_string());
+            }
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// Detecta una ruta de archivo clicable (`archivo.rs:42:10`, `./src/app.rs:8`, etc.) bajo `(view_row, col)`.
+    pub fn link_at(
+        &self,
+        view_row: usize,
+        col: usize,
+        workspace_root: &Path,
+    ) -> Option<TerminalLink> {
+        let row = self.visible_row(view_row)?;
+        if col >= row.len() {
+            return None;
+        }
+        let chars: Vec<char> = row.iter().map(|c| c.ch).collect();
+        if chars[col].is_whitespace() {
+            return None;
+        }
+
+        let is_delim = |ch: char| {
+            ch.is_whitespace()
+                || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | '|' | ';')
+        };
+
+        let mut start = col;
+        while start > 0 && !is_delim(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < chars.len() && !is_delim(chars[end]) {
+            end += 1;
+        }
+
+        // Recortar puntuación exterior habitual (`(src/main.rs:10)`, `src/main.rs:10,`).
+        while start < end && matches!(chars[start], '(' | ',') {
+            start += 1;
+        }
+        while end > start && matches!(chars[end - 1], ',' | '.' | ':') {
+            end -= 1;
+        }
+        // Solo quitar `)` final si no forma parte de `archivo.rs(42,10)`.
+        let slice_str: String = chars[start..end].iter().collect();
+        let trimmed = if slice_str.ends_with(')') && !slice_str.contains('(') {
+            end = end.saturating_sub(1);
+            &slice_str[..slice_str.len() - 1]
+        } else {
+            slice_str.as_str()
+        };
+
+        let (path, line, col_num) = parse_terminal_file_ref(trimmed, workspace_root)?;
+        Some(TerminalLink {
+            path,
+            line,
+            col: col_num,
+            start_col: start,
+            end_col: end,
+        })
+    }
+
     /// Traduce un evento de teclado de `winit` a secuencias VT100 y las envía al PTY.
     pub fn handle_key_event(&mut self, event: &KeyEvent, modifiers: ModifiersState) -> bool {
         if event.state != ElementState::Pressed {
@@ -442,45 +650,60 @@ impl TerminalState {
         }
 
         let app = self.app_cursor_keys;
-        let seq: Option<&[u8]> = match &event.logical_key {
-            Key::Named(NamedKey::Enter) => Some(b"\r"),
+        let mod_param = xterm_modifier_param(shift, alt, ctrl);
+        let seq: Option<Vec<u8>> = match &event.logical_key {
+            Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
             Key::Named(NamedKey::Backspace) => {
-                if alt {
-                    Some(b"\x1b\x7f")
+                if ctrl {
+                    Some(b"\x17".to_vec())
+                } else if alt {
+                    Some(b"\x1b\x7f".to_vec())
                 } else {
-                    Some(b"\x7f")
+                    Some(b"\x7f".to_vec())
                 }
             }
             Key::Named(NamedKey::Tab) => {
                 if shift {
-                    Some(b"\x1b[Z")
+                    Some(b"\x1b[Z".to_vec())
                 } else {
-                    Some(b"\t")
+                    Some(b"\t".to_vec())
                 }
             }
-            Key::Named(NamedKey::Escape) => Some(b"\x1b"),
-            Key::Named(NamedKey::ArrowUp) => Some(if app { b"\x1bOA" } else { b"\x1b[A" }),
-            Key::Named(NamedKey::ArrowDown) => Some(if app { b"\x1bOB" } else { b"\x1b[B" }),
-            Key::Named(NamedKey::ArrowRight) => Some(if app { b"\x1bOC" } else { b"\x1b[C" }),
-            Key::Named(NamedKey::ArrowLeft) => Some(if app { b"\x1bOD" } else { b"\x1b[D" }),
-            Key::Named(NamedKey::Home) => Some(if app { b"\x1bOH" } else { b"\x1b[H" }),
-            Key::Named(NamedKey::End) => Some(if app { b"\x1bOF" } else { b"\x1b[F" }),
-            Key::Named(NamedKey::Insert) => Some(b"\x1b[2~"),
-            Key::Named(NamedKey::Delete) => Some(b"\x1b[3~"),
-            Key::Named(NamedKey::PageUp) => Some(b"\x1b[5~"),
-            Key::Named(NamedKey::PageDown) => Some(b"\x1b[6~"),
+            Key::Named(NamedKey::Escape) => Some(b"\x1b".to_vec()),
+            Key::Named(NamedKey::ArrowUp) => Some(xterm_csi_cursor(b'A', app, mod_param)),
+            Key::Named(NamedKey::ArrowDown) => Some(xterm_csi_cursor(b'B', app, mod_param)),
+            Key::Named(NamedKey::ArrowRight) => Some(xterm_csi_cursor(b'C', app, mod_param)),
+            Key::Named(NamedKey::ArrowLeft) => Some(xterm_csi_cursor(b'D', app, mod_param)),
+            Key::Named(NamedKey::Home) => Some(xterm_csi_cursor(b'H', app, mod_param)),
+            Key::Named(NamedKey::End) => Some(xterm_csi_cursor(b'F', app, mod_param)),
+            Key::Named(NamedKey::Insert) => Some(xterm_tilde_key(2, mod_param)),
+            Key::Named(NamedKey::Delete) => Some(xterm_tilde_key(3, mod_param)),
+            Key::Named(NamedKey::PageUp) => Some(xterm_tilde_key(5, mod_param)),
+            Key::Named(NamedKey::PageDown) => Some(xterm_tilde_key(6, mod_param)),
+            Key::Named(NamedKey::F1) => Some(b"\x1bOP".to_vec()),
+            Key::Named(NamedKey::F2) => Some(b"\x1bOQ".to_vec()),
+            Key::Named(NamedKey::F3) => Some(b"\x1bOR".to_vec()),
+            Key::Named(NamedKey::F4) => Some(b"\x1bOS".to_vec()),
+            Key::Named(NamedKey::F5) => Some(b"\x1b[15~".to_vec()),
+            Key::Named(NamedKey::F6) => Some(b"\x1b[17~".to_vec()),
+            Key::Named(NamedKey::F7) => Some(b"\x1b[18~".to_vec()),
+            Key::Named(NamedKey::F8) => Some(b"\x1b[19~".to_vec()),
+            Key::Named(NamedKey::F9) => Some(b"\x1b[20~".to_vec()),
+            Key::Named(NamedKey::F10) => Some(b"\x1b[21~".to_vec()),
+            Key::Named(NamedKey::F11) => Some(b"\x1b[23~".to_vec()),
+            Key::Named(NamedKey::F12) => Some(b"\x1b[24~".to_vec()),
             Key::Named(NamedKey::Space) => {
                 if ctrl {
-                    Some(b"\x00")
+                    Some(b"\x00".to_vec())
                 } else {
-                    Some(b" ")
+                    Some(b" ".to_vec())
                 }
             }
             _ => None,
         };
 
         if let Some(bytes) = seq {
-            self.write_bytes(bytes);
+            self.write_bytes(&bytes);
             return true;
         }
 
@@ -524,6 +747,121 @@ impl TerminalState {
     }
 }
 
+fn parse_terminal_file_ref(
+    token: &str,
+    workspace_root: &Path,
+) -> Option<(PathBuf, Option<usize>, Option<usize>)> {
+    let raw = token.trim();
+    if raw.len() < 2 {
+        return None;
+    }
+
+    // Soportar URI `file:///ruta/archivo:linea:col`
+    let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
+
+    // Extraer sufijo `:linea:col`, `:linea` o `(linea,col)`
+    let (path_part, line, col) = if let Some(paren_idx) = cleaned.rfind('(')
+        && cleaned.ends_with(')')
+    {
+        let inner = &cleaned[paren_idx + 1..cleaned.len() - 1];
+        let mut nums = inner.split([',', ':']);
+        let l = nums.next().and_then(|s| s.parse::<usize>().ok());
+        let c = nums.next().and_then(|s| s.parse::<usize>().ok());
+        if l.is_some() {
+            (&cleaned[..paren_idx], l, c)
+        } else {
+            (cleaned, None, None)
+        }
+    } else {
+        let mut parts: Vec<&str> = cleaned.split(':').collect();
+        let mut trailing_nums: Vec<usize> = Vec::new();
+        while parts.len() > 1 && trailing_nums.len() < 2 {
+            if let Ok(n) = parts.last().unwrap().parse::<usize>() {
+                trailing_nums.push(n);
+                parts.pop();
+            } else {
+                break;
+            }
+        }
+        trailing_nums.reverse();
+        let base_len: usize = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+        let l = trailing_nums.first().copied();
+        let c = trailing_nums.get(1).copied();
+        (&cleaned[..base_len], l, c)
+    };
+
+    if path_part.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<PathBuf> = if let Some(rest) = path_part.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            vec![PathBuf::from(home).join(rest)]
+        } else {
+            Vec::new()
+        }
+    } else if Path::new(path_part).is_absolute() {
+        vec![PathBuf::from(path_part)]
+    } else {
+        let mut list = vec![workspace_root.join(path_part)];
+        if let Some(stripped) = path_part
+            .strip_prefix("a/")
+            .or_else(|| path_part.strip_prefix("b/"))
+        {
+            list.push(workspace_root.join(stripped));
+        }
+        list
+    };
+
+    for cand in candidates {
+        if cand.is_file() {
+            let canonical = std::fs::canonicalize(&cand).unwrap_or(cand);
+            return Some((canonical, line, col));
+        }
+    }
+    None
+}
+
+fn shell_label_for(shell_path: &str) -> String {
+    Path::new(shell_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sh")
+        .to_ascii_uppercase()
+}
+
+fn xterm_modifier_param(shift: bool, alt: bool, ctrl: bool) -> u8 {
+    let mut code = 1u8;
+    if shift {
+        code += 1;
+    }
+    if alt {
+        code += 2;
+    }
+    if ctrl {
+        code += 4;
+    }
+    code
+}
+
+fn xterm_csi_cursor(final_byte: u8, app_mode: bool, mod_param: u8) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
+    } else if app_mode {
+        vec![0x1b, b'O', final_byte]
+    } else {
+        vec![0x1b, b'[', final_byte]
+    }
+}
+
+fn xterm_tilde_key(code: u8, mod_param: u8) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[{code};{mod_param}~").into_bytes()
+    } else {
+        format!("\x1b[{code}~").into_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +878,9 @@ mod tests {
             shell_label: "TEST".into(),
             title: None,
             alive: false,
+            selection: None,
+            shell_path: "/bin/sh".into(),
+            available_shells: vec!["/bin/sh".into()],
             workspace_root: PathBuf::from("."),
             wake: Arc::new(|| {}),
             pty: None,
@@ -590,5 +931,42 @@ mod tests {
         t.feed_bytes(b"\x1b[?1049l");
         assert!(!t.in_alt_screen);
         assert_eq!(t.grid[1][5].ch, '3');
+    }
+
+    #[test]
+    fn handles_fish_v4_dcs_kitty_csi_and_colon_sgr_without_corruption() {
+        let mut t = headless_terminal(40, 4);
+        // Secuencias reales emitidas por fish 4.x al arrancar y renderizar prompts.
+        t.feed_bytes(b"A\x1bP+q696e646e\x1b\\B");
+        assert_eq!(t.grid[0][0].ch, 'A');
+        assert_eq!(t.grid[0][1].ch, 'B');
+        assert_eq!(t.cursor_col, 2);
+
+        // Kitty keyboard protocol (`CSI = 5 u` / `CSI < u`) NO debe restaurar el cursor a (0,0).
+        t.feed_bytes(b"\x1b[=5u\x1b[<u\x1b[2 qC");
+        assert_eq!(t.grid[0][2].ch, 'C');
+        assert_eq!(t.cursor_col, 3);
+
+        // SGR Truecolor separado por `:` (`38:2::R:G:B` y `38:5:N`).
+        t.feed_bytes(b"\x1b[38:2::255:123:28mF\x1b[0m");
+        assert_eq!(t.grid[0][3].ch, 'F');
+        assert_eq!(t.grid[0][3].fg, Some(Rgba8::new(255, 123, 28, 255)));
+    }
+
+    #[test]
+    fn extracts_terminal_selection_and_parses_clickable_file_links() {
+        let mut t = headless_terminal(50, 4);
+        t.feed_bytes(b"error --> Cargo.toml:12:4 failed\r\nsegunda linea");
+        t.start_selection(0, 10);
+        t.update_selection(0, 24);
+        assert_eq!(t.selected_text().as_deref(), Some("Cargo.toml:12:4"));
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let link = t.link_at(0, 14, &root).expect("debe detectar Cargo.toml:12:4");
+        assert!(link.path.ends_with("Cargo.toml"));
+        assert_eq!(link.line, Some(12));
+        assert_eq!(link.col, Some(4));
+        assert_eq!(link.start_col, 10);
+        assert_eq!(link.end_col, 25);
     }
 }

@@ -216,9 +216,9 @@ mod tests {
 
     #[test]
     fn generates_full_and_compact_forgesh_pixel_banners() {
-        let full = build_forgesh_banner(48, "BASH", Path::new("/tmp/proyecto"));
+        let full = build_forgesh_banner(48, "FISH", Path::new("/tmp/proyecto"));
         assert!(full.contains("ForgeSH"));
-        assert!(full.contains("BASH"));
+        assert!(full.contains("FISH"));
         assert!(full.contains('▀') || full.contains('█'));
 
         let compact = build_forgesh_banner(30, "ZSH", Path::new("/tmp/proyecto"));

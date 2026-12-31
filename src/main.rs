@@ -45,11 +45,21 @@ use crate::workspace::AppEvent;
 
 fn main() {
     let mut transparent = false;
+    let mut shell_override: Option<String> = None;
     let mut path_arg: Option<PathBuf> = None;
 
-    for arg in env::args().skip(1) {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--transparent" {
             transparent = true;
+        } else if arg == "--shell" {
+            if let Some(sh) = args.next() {
+                shell_override = Some(sh);
+            }
+        } else if let Some(sh) = arg.strip_prefix("--shell=") {
+            if !sh.trim().is_empty() {
+                shell_override = Some(sh.to_string());
+            }
         } else if path_arg.is_none() {
             path_arg = Some(PathBuf::from(arg));
         }
@@ -63,7 +73,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(proxy, path_arg, cwd, transparent);
+    let mut app = App::new(proxy, path_arg, cwd, transparent, shell_override);
     event_loop
         .run_app(&mut app)
         .expect("Error en el event loop principal");

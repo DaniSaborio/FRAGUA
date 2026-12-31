@@ -40,6 +40,20 @@ impl TerminalState {
                 self.osc_buf.clear();
                 self.parser = ParserMode::Ground;
             }
+            ParserMode::Dcs => {
+                if b == 0x1b {
+                    self.parser = ParserMode::DcsEsc;
+                } else if b == 0x07 || b == 0x18 || b == 0x1a {
+                    self.parser = ParserMode::Ground;
+                }
+            }
+            ParserMode::DcsEsc => {
+                if b == b'\\' {
+                    self.parser = ParserMode::Ground;
+                } else if b != 0x1b {
+                    self.parser = ParserMode::Dcs;
+                }
+            }
         }
     }
 
@@ -107,6 +121,10 @@ impl TerminalState {
                 self.osc_buf.clear();
                 self.parser = ParserMode::Osc;
             }
+            b'P' | b'_' | b'^' | b'X' => {
+                // DCS (XTGETTCAP en fish 4.x), APC, PM, SOS: consumir hasta ST (`ESC \`).
+                self.parser = ParserMode::Dcs;
+            }
             b'(' | b')' | b'*' | b'+' => {
                 self.parser = ParserMode::EscapeCharset;
             }
@@ -172,6 +190,10 @@ impl TerminalState {
                         self.title = Some(trimmed.to_string());
                     }
                 }
+                "11" if rest.trim() == "?" => {
+                    // Responder color de fondo oscuro (#0D0F14) para que fish elija paleta oscura.
+                    self.reply_pty(b"\x1b]11;rgb:0d0d/0f0f/1414\x1b\\");
+                }
                 _ => {}
             }
         }
@@ -181,19 +203,34 @@ impl TerminalState {
         let s = std::str::from_utf8(raw).unwrap_or("");
         let (private, param_str) = if let Some(stripped) = s.strip_prefix('?') {
             (true, stripped)
-        } else if s.starts_with('>') {
-            // Secondary DA / modificadores xterm: ignorar con seguridad.
+        } else if s.starts_with('>') || s.starts_with('<') || s.starts_with('=') {
+            // Secondary DA, Kitty keyboard protocol (`CSI = ... u` / `CSI < u`), modifyOtherKeys:
+            // ignorar de forma segura sin disparar comandos estándar como `CSI u` (restore cursor).
             return;
         } else {
             (false, s)
         };
+
+        // Secuencias con bytes intermedios (ej. `CSI 2 SP q` DECSCUSR, `CSI ? ... $ p` DECRQM):
+        // ignorarlas con seguridad para evitar efectos secundarios en el cursor.
+        if param_str
+            .bytes()
+            .any(|b| !(b.is_ascii_digit() || b == b';' || b == b':'))
+        {
+            return;
+        }
+
+        if !private && final_byte == b'm' {
+            self.apply_sgr_str(param_str);
+            return;
+        }
 
         let params: Vec<u16> = if param_str.is_empty() {
             Vec::new()
         } else {
             param_str
                 .split(';')
-                .map(|p| p.parse::<u16>().unwrap_or(0))
+                .map(|p| p.split(':').next().unwrap_or("").parse::<u16>().unwrap_or(0))
                 .collect()
         };
 
@@ -439,26 +476,67 @@ impl TerminalState {
                 self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
                 self.pending_wrap = false;
             }
-            b'n' => {
-                // DSR: Cursor Position Report (evita bloqueos en prompts zsh/starship).
-                if params.first().copied() == Some(6) {
-                    let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
-                    self.write_bytes(reply.as_bytes());
+            b'c' => {
+                // DA1 (Primary Device Attributes): responder como VT220 con color ANSI
+                // para evitar bloqueos de arranque en fish 4.x.
+                if params.is_empty() || params.first().copied() == Some(0) {
+                    self.reply_pty(b"\x1b[?62;22c");
                 }
             }
-            b'm' => self.apply_sgr(&params),
+            b'n' if params.first().copied() == Some(6) => {
+                // DSR: Cursor Position Report (evita bloqueos en prompts fish/zsh/starship).
+                let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                self.reply_pty(reply.as_bytes());
+            }
             _ => {}
         }
     }
 
-    fn apply_sgr(&mut self, params: &[u16]) {
-        if params.is_empty() {
+    fn apply_sgr_str(&mut self, param_str: &str) {
+        if param_str.is_empty() {
             self.style = CellStyle::default();
             return;
         }
+
+        let tokens: Vec<&str> = param_str.split(';').collect();
         let mut i = 0;
-        while i < params.len() {
-            match params[i] {
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok.contains(':') {
+                let subs: Vec<Option<u16>> = tok
+                    .split(':')
+                    .map(|p| if p.is_empty() { None } else { p.parse::<u16>().ok() })
+                    .collect();
+                match subs.first().copied().flatten() {
+                    Some(38) => {
+                        if let Some(col) = parse_colon_extended_color(&subs[1..]) {
+                            self.style.fg = Some(col);
+                        }
+                    }
+                    Some(48) => {
+                        if let Some(col) = parse_colon_extended_color(&subs[1..]) {
+                            self.style.bg = Some(col);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+
+            let code = if tok.is_empty() {
+                0
+            } else {
+                match tok.parse::<u16>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        i += 1;
+                        continue;
+                    }
+                }
+            };
+
+            match code {
                 0 => self.style = CellStyle::default(),
                 1 => self.style.bold = true,
                 2 => self.style.dim = true,
@@ -468,24 +546,34 @@ impl TerminalState {
                     self.style.dim = false;
                 }
                 27 => self.style.reverse = false,
-                30..=37 => self.style.fg = Some(ansi_16_color((params[i] - 30) as u8)),
+                30..=37 => self.style.fg = Some(ansi_16_color((code - 30) as u8)),
                 38 => {
-                    if let Some((col, consumed)) = parse_extended_color(&params[i + 1..]) {
+                    let rest: Vec<u16> = tokens[i + 1..]
+                        .iter()
+                        .take(4)
+                        .map(|t| t.parse::<u16>().unwrap_or(0))
+                        .collect();
+                    if let Some((col, consumed)) = parse_extended_color(&rest) {
                         self.style.fg = Some(col);
                         i += consumed;
                     }
                 }
                 39 => self.style.fg = None,
-                40..=47 => self.style.bg = Some(ansi_16_color((params[i] - 40) as u8)),
+                40..=47 => self.style.bg = Some(ansi_16_color((code - 40) as u8)),
                 48 => {
-                    if let Some((col, consumed)) = parse_extended_color(&params[i + 1..]) {
+                    let rest: Vec<u16> = tokens[i + 1..]
+                        .iter()
+                        .take(4)
+                        .map(|t| t.parse::<u16>().unwrap_or(0))
+                        .collect();
+                    if let Some((col, consumed)) = parse_extended_color(&rest) {
                         self.style.bg = Some(col);
                         i += consumed;
                     }
                 }
                 49 => self.style.bg = None,
-                90..=97 => self.style.fg = Some(ansi_16_color((params[i] - 90 + 8) as u8)),
-                100..=107 => self.style.bg = Some(ansi_16_color((params[i] - 100 + 8) as u8)),
+                90..=97 => self.style.fg = Some(ansi_16_color((code - 90 + 8) as u8)),
+                100..=107 => self.style.bg = Some(ansi_16_color((code - 100 + 8) as u8)),
                 _ => {}
             }
             i += 1;
@@ -701,6 +789,34 @@ fn parse_extended_color(rest: &[u16]) -> Option<(Rgba8, usize)> {
             let g = *rest.get(2)? as u8;
             let b = *rest.get(3)? as u8;
             Some((Rgba8::new(r, g, b, 255), 4))
+        }
+        _ => None,
+    }
+}
+
+/// Parsea colores extendidos con subparámetros separados por `:` (ITU T.416 / fish / kitty):
+/// `38:5:n`, `38:2:cs:r:g:b` o `38:2:r:g:b`.
+fn parse_colon_extended_color(rest: &[Option<u16>]) -> Option<Rgba8> {
+    match rest.first().copied().flatten()? {
+        5 => {
+            let idx = rest.get(1).copied().flatten()? as u8;
+            Some(ansi_256_color(idx))
+        }
+        2 => {
+            let (r, g, b) = if rest.len() >= 5 {
+                (
+                    rest.get(2).copied().flatten()? as u8,
+                    rest.get(3).copied().flatten()? as u8,
+                    rest.get(4).copied().flatten()? as u8,
+                )
+            } else {
+                (
+                    rest.get(1).copied().flatten()? as u8,
+                    rest.get(2).copied().flatten()? as u8,
+                    rest.get(3).copied().flatten()? as u8,
+                )
+            };
+            Some(Rgba8::new(r, g, b, 255))
         }
         _ => None,
     }

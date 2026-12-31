@@ -40,8 +40,10 @@ pub struct TextLayer {
     last_scale: f32,
 
     // ── Buffers de la vista del Editor ──────────────────────────────────────
-    // Barra superior (solo buscador Ctrl+F)
+    // Barra superior (buscador Ctrl+F y reemplazo Ctrl+H)
     pub(super) search_buf: Buffer,
+    pub(super) btn_replace_one_buf: Buffer,
+    pub(super) btn_replace_all_buf: Buffer,
     pub(super) btn_search_prev_buf: Buffer,
     pub(super) btn_search_next_buf: Buffer,
     pub(super) btn_search_clear_buf: Buffer,
@@ -61,6 +63,7 @@ pub struct TextLayer {
 
     // Panel derecho (Terminal PTY)
     pub(super) term_header_buf: Buffer,
+    pub(super) term_shell_buf: Buffer,
     pub(super) term_clear_buf: Buffer,
     pub(super) term_buf: Buffer,
 
@@ -158,6 +161,8 @@ impl TextLayer {
             last_scale: scale,
 
             search_buf: make_buf(ui_m),
+            btn_replace_one_buf: make_buf(small_m),
+            btn_replace_all_buf: make_buf(small_m),
             btn_search_prev_buf: make_buf(small_m),
             btn_search_next_buf: make_buf(small_m),
             btn_search_clear_buf: make_buf(small_m),
@@ -174,6 +179,7 @@ impl TextLayer {
             btn_diag_next_buf: make_buf(small_m),
 
             term_header_buf: make_buf(small_m),
+            term_shell_buf: make_buf(small_m),
             term_clear_buf: make_buf(small_m),
             term_buf: make_buf(term_m),
 
@@ -246,6 +252,8 @@ impl TextLayer {
         let (title_m, code_m, term_m, ui_m, small_m) = scaled_metrics(theme, scale);
 
         self.search_buf.set_metrics(ui_m);
+        self.btn_replace_one_buf.set_metrics(small_m);
+        self.btn_replace_all_buf.set_metrics(small_m);
         self.btn_search_prev_buf.set_metrics(small_m);
         self.btn_search_next_buf.set_metrics(small_m);
         self.btn_search_clear_buf.set_metrics(small_m);
@@ -262,6 +270,7 @@ impl TextLayer {
         self.btn_diag_next_buf.set_metrics(small_m);
 
         self.term_header_buf.set_metrics(small_m);
+        self.term_shell_buf.set_metrics(small_m);
         self.term_clear_buf.set_metrics(small_m);
         self.term_buf.set_metrics(term_m);
 

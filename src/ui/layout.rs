@@ -30,8 +30,10 @@ pub struct EditorLayout {
     pub window: Rect,
     pub scale: f32,
 
-    // ── Barra superior: únicamente el buscador de código (Ctrl+F) ───────────
+    // ── Barra superior: buscador y reemplazo de código (Ctrl+F / Ctrl+H) ────
     pub search_bar: Rect,
+    pub btn_replace_one: Rect,
+    pub btn_replace_all: Rect,
     pub btn_search_prev: Rect,
     pub btn_search_next: Rect,
     pub btn_search_clear: Rect,
@@ -55,6 +57,7 @@ pub struct EditorLayout {
     pub terminal_card: Option<Rect>,
     pub terminal_area: Rect,
     pub terminal_scrollbar: Rect,
+    pub btn_switch_shell: Rect,
     pub btn_clear_term: Rect,
 
     // ── Barra inferior: Información y controles del editor ──────────────────
@@ -165,29 +168,55 @@ pub fn compute_editor_layout(
     let search_pill_y = search_bar.y + ((top_h - pill_h) * 0.5).round();
     let search_btn_w = (34.0 * scale).round();
 
-    let (btn_search_prev, btn_search_next, btn_search_clear) = if search_bar.w >= 260.0 * scale {
-        let clr_r = Rect::new(
-            search_bar.right() - 10.0 * scale - search_btn_w,
-            search_pill_y,
-            search_btn_w,
-            pill_h,
-        );
-        let next_r = Rect::new(
-            clr_r.x - pill_gap - search_btn_w,
-            search_pill_y,
-            search_btn_w,
-            pill_h,
-        );
-        let prev_r = Rect::new(
-            next_r.x - pill_gap - search_btn_w,
-            search_pill_y,
-            search_btn_w,
-            pill_h,
-        );
-        (prev_r, next_r, clr_r)
-    } else {
-        (Rect::default(), Rect::default(), Rect::default())
-    };
+    let (btn_replace_one, btn_replace_all, btn_search_prev, btn_search_next, btn_search_clear) =
+        if search_bar.w >= 260.0 * scale {
+            let clr_r = Rect::new(
+                search_bar.right() - 10.0 * scale - search_btn_w,
+                search_pill_y,
+                search_btn_w,
+                pill_h,
+            );
+            let next_r = Rect::new(
+                clr_r.x - pill_gap - search_btn_w,
+                search_pill_y,
+                search_btn_w,
+                pill_h,
+            );
+            let prev_r = Rect::new(
+                next_r.x - pill_gap - search_btn_w,
+                search_pill_y,
+                search_btn_w,
+                pill_h,
+            );
+            let rep_all_w = (58.0 * scale).round();
+            let rep_one_w = (62.0 * scale).round();
+            let (rep_one_r, rep_all_r) = if search_bar.w >= 460.0 * scale {
+                let all_r = Rect::new(
+                    prev_r.x - pill_gap - rep_all_w,
+                    search_pill_y,
+                    rep_all_w,
+                    pill_h,
+                );
+                let one_r = Rect::new(
+                    all_r.x - pill_gap - rep_one_w,
+                    search_pill_y,
+                    rep_one_w,
+                    pill_h,
+                );
+                (one_r, all_r)
+            } else {
+                (Rect::default(), Rect::default())
+            };
+            (rep_one_r, rep_all_r, prev_r, next_r, clr_r)
+        } else {
+            (
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+            )
+        };
 
     // ─── 2. BARRA INFERIOR: toda la información y botones de control ────────
     let bot_y = (pad + inner_h - bot_h).max(search_bar.bottom() + gap + 60.0);
@@ -338,46 +367,55 @@ pub fn compute_editor_layout(
         };
 
     // Panel derecho: Terminal PTY a altura completa
-    let (terminal_card, terminal_area, terminal_scrollbar, btn_clear_term, editor_right) =
-        if terminal_enabled {
-            let term_x = pad + inner_w - actual_term_w;
-            let t_card = Rect::new(term_x, body_y, actual_term_w, body_h);
-            let t_header_h = (TERM_HEADER_H * scale).round();
-            let t_pad_x = (10.0 * scale).round();
-            let t_pad_y = (6.0 * scale).round();
-            let t_sb_w = (6.0 * scale).round();
+    let (
+        terminal_card,
+        terminal_area,
+        terminal_scrollbar,
+        btn_switch_shell,
+        btn_clear_term,
+        editor_right,
+    ) = if terminal_enabled {
+        let term_x = pad + inner_w - actual_term_w;
+        let t_card = Rect::new(term_x, body_y, actual_term_w, body_h);
+        let t_header_h = (TERM_HEADER_H * scale).round();
+        let t_pad_x = (10.0 * scale).round();
+        let t_pad_y = (6.0 * scale).round();
+        let t_sb_w = (6.0 * scale).round();
 
-            let t_sb = Rect::new(
-                t_card.right() - t_sb_w - (6.0 * scale).round(),
-                t_card.y + t_header_h + (6.0 * scale).round(),
-                t_sb_w,
-                (t_card.h - t_header_h - 14.0 * scale).max(20.0),
-            );
-            let t_area = Rect::new(
-                t_card.x + t_pad_x,
-                t_card.y + t_header_h + t_pad_y,
-                (t_sb.x - (t_card.x + t_pad_x) - 6.0 * scale).max(60.0),
-                (t_card.h - t_header_h - t_pad_y * 2.0).max(24.0),
-            );
-            let clr_w = (76.0 * scale).round();
-            let clr_h = (24.0 * scale).round();
-            let clr_btn = Rect::new(
-                t_card.right() - clr_w - 10.0 * scale,
-                t_card.y + ((t_header_h - clr_h) * 0.5).round(),
-                clr_w,
-                clr_h,
-            );
-
-            (Some(t_card), t_area, t_sb, clr_btn, term_x - gap)
+        let t_sb = Rect::new(
+            t_card.right() - t_sb_w - (6.0 * scale).round(),
+            t_card.y + t_header_h + (6.0 * scale).round(),
+            t_sb_w,
+            (t_card.h - t_header_h - 14.0 * scale).max(20.0),
+        );
+        let t_area = Rect::new(
+            t_card.x + t_pad_x,
+            t_card.y + t_header_h + t_pad_y,
+            (t_sb.x - (t_card.x + t_pad_x) - 6.0 * scale).max(60.0),
+            (t_card.h - t_header_h - t_pad_y * 2.0).max(24.0),
+        );
+        let clr_w = (76.0 * scale).round();
+        let clr_h = (24.0 * scale).round();
+        let clr_y = t_card.y + ((t_header_h - clr_h) * 0.5).round();
+        let clr_btn = Rect::new(t_card.right() - clr_w - 10.0 * scale, clr_y, clr_w, clr_h);
+        let sw_w = (76.0 * scale).round();
+        let sw_btn = if t_card.w >= 320.0 * scale {
+            Rect::new(clr_btn.x - pill_gap - sw_w, clr_y, sw_w, clr_h)
         } else {
-            (
-                None,
-                Rect::default(),
-                Rect::default(),
-                Rect::default(),
-                pad + inner_w,
-            )
+            Rect::default()
         };
+
+        (Some(t_card), t_area, t_sb, sw_btn, clr_btn, term_x - gap)
+    } else {
+        (
+            None,
+            Rect::default(),
+            Rect::default(),
+            Rect::default(),
+            Rect::default(),
+            pad + inner_w,
+        )
+    };
 
     // Centro: Editor de código (+ banner contextual de consejos de error si hay diagnósticos)
     let editor_w = (editor_right - editor_x).max(160.0);
@@ -546,6 +584,8 @@ pub fn compute_editor_layout(
         window: Rect::new(0.0, 0.0, width, height),
         scale,
         search_bar,
+        btn_replace_one,
+        btn_replace_all,
         btn_search_prev,
         btn_search_next,
         btn_search_clear,
@@ -563,6 +603,7 @@ pub fn compute_editor_layout(
         terminal_card,
         terminal_area,
         terminal_scrollbar,
+        btn_switch_shell,
         btn_clear_term,
         bottom_nav,
         btn_home,

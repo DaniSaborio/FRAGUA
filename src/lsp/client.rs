@@ -19,9 +19,11 @@ use std::thread;
 use serde_json::{Value, json};
 
 use crate::lsp::protocol::{
-    LspCompletionItem, LspDiagnostic, LspHover, LspLocation, LspPosition, encode_jsonrpc_message,
+    LspCodeAction, LspCompletionItem, LspDiagnostic, LspHover, LspLocation, LspPosition, LspRange,
+    LspSignatureHelp, LspTextEdit, LspWorkspaceEdit, encode_jsonrpc_message, parse_code_actions,
     parse_completion_items, parse_definition_locations, parse_diagnostics, parse_hover,
-    path_to_file_uri, read_jsonrpc_message,
+    parse_signature_help, parse_text_edits, parse_workspace_edit, path_to_file_uri,
+    read_jsonrpc_message,
 };
 use crate::syntax::Language;
 
@@ -292,6 +294,10 @@ pub(crate) enum PendingRequestKind {
     Completion,
     Hover,
     Definition,
+    CodeAction,
+    Rename,
+    Formatting,
+    SignatureHelp,
     Shutdown,
 }
 
@@ -303,6 +309,7 @@ pub(crate) enum LspIncoming {
         pid: u32,
         server_name: String,
         trigger_chars: Vec<char>,
+        signature_trigger_chars: Vec<char>,
     },
     Diagnostics {
         uri: String,
@@ -320,6 +327,23 @@ pub(crate) enum LspIncoming {
         request_id: u64,
         locations: Vec<LspLocation>,
     },
+    CodeActions {
+        request_id: u64,
+        actions: Vec<LspCodeAction>,
+    },
+    Rename {
+        request_id: u64,
+        edit: LspWorkspaceEdit,
+        error: Option<String>,
+    },
+    Formatting {
+        request_id: u64,
+        edits: Vec<LspTextEdit>,
+    },
+    SignatureHelp {
+        request_id: u64,
+        help: Option<LspSignatureHelp>,
+    },
     Exited {
         kind: LspServerKind,
         pid: u32,
@@ -335,6 +359,7 @@ pub(crate) struct LspClient {
     pub command_line: String,
     pub initialized: bool,
     pub trigger_chars: Vec<char>,
+    pub signature_trigger_chars: Vec<char>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, PendingRequestKind>>>,
     write_tx: Sender<String>,
@@ -438,6 +463,11 @@ impl LspClient {
                 };
 
                 let result = msg.get("result").unwrap_or(&Value::Null);
+                let error_msg = msg
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
                 match req_kind {
                     PendingRequestKind::Initialize => {
                         let server_name = result
@@ -447,11 +477,13 @@ impl LspClient {
                             .unwrap_or(&default_name)
                             .to_string();
                         let trigger_chars = extract_trigger_chars(result);
+                        let signature_trigger_chars = extract_signature_trigger_chars(result);
                         let _ = incoming_tx.send(LspIncoming::Initialized {
                             kind,
                             pid,
                             server_name,
                             trigger_chars,
+                            signature_trigger_chars,
                         });
                         wake();
                     }
@@ -479,6 +511,39 @@ impl LspClient {
                         });
                         wake();
                     }
+                    PendingRequestKind::CodeAction => {
+                        let actions = parse_code_actions(result);
+                        let _ = incoming_tx.send(LspIncoming::CodeActions {
+                            request_id: resp_id,
+                            actions,
+                        });
+                        wake();
+                    }
+                    PendingRequestKind::Rename => {
+                        let edit = parse_workspace_edit(result);
+                        let _ = incoming_tx.send(LspIncoming::Rename {
+                            request_id: resp_id,
+                            edit,
+                            error: error_msg,
+                        });
+                        wake();
+                    }
+                    PendingRequestKind::Formatting => {
+                        let edits = parse_text_edits(result);
+                        let _ = incoming_tx.send(LspIncoming::Formatting {
+                            request_id: resp_id,
+                            edits,
+                        });
+                        wake();
+                    }
+                    PendingRequestKind::SignatureHelp => {
+                        let help = parse_signature_help(result);
+                        let _ = incoming_tx.send(LspIncoming::SignatureHelp {
+                            request_id: resp_id,
+                            help,
+                        });
+                        wake();
+                    }
                     PendingRequestKind::Shutdown => {}
                 }
             }
@@ -498,6 +563,7 @@ impl LspClient {
             command_line: spec.command_line(),
             initialized: false,
             trigger_chars: default_trigger_chars(kind),
+            signature_trigger_chars: vec!['(', ','],
             next_id: AtomicU64::new(1),
             pending,
             write_tx,
@@ -554,6 +620,31 @@ impl LspClient {
                     "definition": {
                         "dynamicRegistration": false,
                         "linkSupport": true
+                    },
+                    "codeAction": {
+                        "dynamicRegistration": false,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["", "quickfix", "refactor", "source"]
+                            }
+                        }
+                    },
+                    "rename": {
+                        "dynamicRegistration": false,
+                        "prepareSupport": false
+                    },
+                    "formatting": {
+                        "dynamicRegistration": false
+                    },
+                    "signatureHelp": {
+                        "dynamicRegistration": false,
+                        "signatureInformation": {
+                            "documentationFormat": ["plaintext", "markdown"],
+                            "parameterInformation": {
+                                "labelOffsetSupport": true
+                            },
+                            "activeParameterSupport": true
+                        }
                     },
                     "publishDiagnostics": {
                         "relatedInformation": false
@@ -649,6 +740,89 @@ impl LspClient {
         )
     }
 
+    pub fn request_code_action(
+        &self,
+        uri: &str,
+        range: LspRange,
+        diagnostics: &[LspDiagnostic],
+    ) -> u64 {
+        let diag_json: Vec<Value> = diagnostics
+            .iter()
+            .filter(|d| {
+                d.range.end.line >= range.start.line && d.range.start.line <= range.end.line
+            })
+            .map(|d| {
+                let mut obj = json!({
+                    "range": {
+                        "start": { "line": d.range.start.line, "character": d.range.start.character },
+                        "end": { "line": d.range.end.line, "character": d.range.end.character }
+                    },
+                    "severity": d.severity as u64,
+                    "message": d.message
+                });
+                if let Some(src) = &d.source {
+                    obj["source"] = Value::String(src.clone());
+                }
+                if let Some(code) = &d.code {
+                    obj["code"] = Value::String(code.clone());
+                }
+                obj
+            })
+            .collect();
+
+        self.send_request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": range.start.line, "character": range.start.character },
+                    "end": { "line": range.end.line, "character": range.end.character }
+                },
+                "context": {
+                    "diagnostics": diag_json
+                }
+            }),
+            PendingRequestKind::CodeAction,
+        )
+    }
+
+    pub fn request_rename(&self, uri: &str, pos: LspPosition, new_name: &str) -> u64 {
+        self.send_request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": pos.line, "character": pos.character },
+                "newName": new_name
+            }),
+            PendingRequestKind::Rename,
+        )
+    }
+
+    pub fn request_formatting(&self, uri: &str, tab_size: usize, insert_spaces: bool) -> u64 {
+        self.send_request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": uri },
+                "options": {
+                    "tabSize": tab_size,
+                    "insertSpaces": insert_spaces
+                }
+            }),
+            PendingRequestKind::Formatting,
+        )
+    }
+
+    pub fn request_signature_help(&self, uri: &str, pos: LspPosition) -> u64 {
+        self.send_request(
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": pos.line, "character": pos.character }
+            }),
+            PendingRequestKind::SignatureHelp,
+        )
+    }
+
     pub fn send_request(&self, method: &str, params: Value, kind: PendingRequestKind) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.pending.lock() {
@@ -728,12 +902,31 @@ fn extract_trigger_chars(init_result: &Value) -> Vec<char> {
         .and_then(Value::as_array)
     {
         for item in arr {
-            if let Some(s) = item.as_str() {
-                if let Some(ch) = s.chars().next() {
-                    if !out.contains(&ch) {
-                        out.push(ch);
-                    }
-                }
+            if let Some(s) = item.as_str()
+                && let Some(ch) = s.chars().next()
+                && !out.contains(&ch)
+            {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+fn extract_signature_trigger_chars(init_result: &Value) -> Vec<char> {
+    let mut out = Vec::new();
+    if let Some(arr) = init_result
+        .get("capabilities")
+        .and_then(|c| c.get("signatureHelpProvider"))
+        .and_then(|sp| sp.get("triggerCharacters"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && let Some(ch) = s.chars().next()
+                && !out.contains(&ch)
+            {
+                out.push(ch);
             }
         }
     }

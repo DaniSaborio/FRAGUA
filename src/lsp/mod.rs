@@ -27,7 +27,8 @@ use crate::lsp::client::{
 };
 pub use crate::lsp::manager_ui::{LspServerModal, LspServerRow, LspServerRowState};
 use crate::lsp::protocol::{
-    LspCompletionItem, LspDiagnostic, LspLocation, LspPosition, LspSeverity, file_uri_to_path,
+    LspCodeAction, LspCompletionItem, LspDiagnostic, LspLocation, LspPosition, LspRange,
+    LspSeverity, LspSignatureHelp, LspTextEdit, LspWorkspaceEdit, file_uri_to_path,
     path_to_file_uri,
 };
 use crate::syntax::Language;
@@ -175,11 +176,69 @@ pub struct HoverPopup {
     pub anchor_col: usize,
 }
 
+/// Estado del popup flotante de acciones rápidas (`Ctrl+.` / `textDocument/codeAction`).
+#[derive(Debug, Clone)]
+pub struct CodeActionPopup {
+    pub actions: Vec<LspCodeAction>,
+    pub selected: usize,
+    pub anchor_line: usize,
+    pub anchor_col: usize,
+}
+
+impl CodeActionPopup {
+    pub fn move_up(&mut self) {
+        if self.actions.is_empty() {
+            return;
+        }
+        self.selected = if self.selected == 0 {
+            self.actions.len() - 1
+        } else {
+            self.selected - 1
+        };
+    }
+
+    pub fn move_down(&mut self) {
+        if self.actions.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.actions.len();
+    }
+
+    pub fn selected_action(&self) -> Option<&LspCodeAction> {
+        self.actions.get(self.selected)
+    }
+}
+
+/// Estado del popup flotante de ayuda de firma (`textDocument/signatureHelp`).
+#[derive(Debug, Clone)]
+pub struct SignatureHelpPopup {
+    pub help: LspSignatureHelp,
+    pub anchor_line: usize,
+    pub anchor_col: usize,
+}
+
+/// Estado del diálogo compacto para renombrar un símbolo (`F2` / `textDocument/rename`).
+#[derive(Debug, Clone)]
+pub struct RenamePrompt {
+    pub original: String,
+    pub input: String,
+    pub line: usize,
+    pub utf16_col: u32,
+}
+
 /// Acción resultante de procesar eventos asíncronos de LSP en el hilo principal.
 #[derive(Debug, Clone)]
 pub enum LspAction {
     Redraw,
     JumpTo(LspLocation),
+    ApplyWorkspaceEdit {
+        edit: LspWorkspaceEdit,
+        label: String,
+    },
+    ApplyFormatting {
+        edits: Vec<LspTextEdit>,
+        save_after: bool,
+    },
     Notice(String),
 }
 
@@ -206,9 +265,16 @@ pub struct LspManager {
     diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     pub completion: Option<CompletionPopup>,
     pub hover: Option<HoverPopup>,
+    pub code_actions: Option<CodeActionPopup>,
+    pub signature_help: Option<SignatureHelpPopup>,
+    pub rename_prompt: Option<RenamePrompt>,
     pending_completion: Option<(u64, usize, usize, String)>,
     pending_hover: Option<(u64, usize, usize)>,
     pending_definition: Option<u64>,
+    pending_code_action: Option<(u64, usize, usize)>,
+    pending_rename: Option<(u64, String)>,
+    pending_formatting: Option<(u64, bool)>,
+    pending_signature_help: Option<(u64, usize, usize)>,
     incoming_tx: Sender<LspIncoming>,
     incoming_rx: Receiver<LspIncoming>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -233,9 +299,16 @@ impl LspManager {
             diagnostics: HashMap::new(),
             completion: None,
             hover: None,
+            code_actions: None,
+            signature_help: None,
+            rename_prompt: None,
             pending_completion: None,
             pending_hover: None,
             pending_definition: None,
+            pending_code_action: None,
+            pending_rename: None,
+            pending_formatting: None,
+            pending_signature_help: None,
             incoming_tx,
             incoming_rx,
             wake: Arc::new(wake),
@@ -813,12 +886,143 @@ impl LspManager {
         true
     }
 
-    /// Cierra popups flotantes de autocompletado y hover.
+    /// Solicita acciones rápidas (`textDocument/codeAction`) en la posición/selección actual.
+    pub fn request_code_action(
+        &mut self,
+        start_line: usize,
+        start_char_col: usize,
+        start_utf16: u32,
+        end_line: usize,
+        end_utf16: u32,
+    ) -> bool {
+        self.dismiss_popups();
+        let Some(doc) = self.open_doc.as_ref() else {
+            return false;
+        };
+        let Some(client) = self.clients.get(&doc.kind) else {
+            return false;
+        };
+        if !client.initialized || !doc.sent_open {
+            return false;
+        }
+        let diags = self
+            .diagnostics
+            .get(&doc.uri)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let range = LspRange {
+            start: LspPosition {
+                line: start_line as u32,
+                character: start_utf16,
+            },
+            end: LspPosition {
+                line: end_line as u32,
+                character: end_utf16,
+            },
+        };
+        let req_id = client.request_code_action(&doc.uri, range, diags);
+        self.pending_code_action = Some((req_id, start_line, start_char_col));
+        true
+    }
+
+    /// Solicita renombrado de símbolo (`textDocument/rename`) en la posición indicada.
+    pub fn request_rename(&mut self, line: usize, utf16_col: u32, new_name: String) -> bool {
+        self.dismiss_popups();
+        let Some(doc) = self.open_doc.as_ref() else {
+            return false;
+        };
+        let Some(client) = self.clients.get(&doc.kind) else {
+            return false;
+        };
+        if !client.initialized || !doc.sent_open {
+            return false;
+        }
+        let req_id = client.request_rename(
+            &doc.uri,
+            LspPosition {
+                line: line as u32,
+                character: utf16_col,
+            },
+            &new_name,
+        );
+        self.pending_rename = Some((req_id, new_name));
+        true
+    }
+
+    /// Solicita formateo del documento activo (`textDocument/formatting`).
+    pub fn request_formatting(&mut self, tab_size: usize, save_after: bool) -> bool {
+        let Some(doc) = self.open_doc.as_ref() else {
+            return false;
+        };
+        let Some(client) = self.clients.get(&doc.kind) else {
+            return false;
+        };
+        if !client.initialized || !doc.sent_open {
+            return false;
+        }
+        let req_id = client.request_formatting(&doc.uri, tab_size, true);
+        self.pending_formatting = Some((req_id, save_after));
+        true
+    }
+
+    /// Comprueba si `inserted` dispara automáticamente `signatureHelp` (ej. `(` o `,`).
+    pub fn should_auto_trigger_signature_help(&self, inserted: &str) -> bool {
+        let Some(last_ch) = inserted.chars().last() else {
+            return false;
+        };
+        let Some(doc) = self.open_doc.as_ref() else {
+            return false;
+        };
+        let Some(client) = self.clients.get(&doc.kind) else {
+            return false;
+        };
+        client.initialized && doc.sent_open && client.signature_trigger_chars.contains(&last_ch)
+    }
+
+    /// Solicita ayuda de firma (`textDocument/signatureHelp`) bajo el cursor.
+    pub fn request_signature_help(&mut self, line: usize, char_col: usize, utf16_col: u32) -> bool {
+        let Some(doc) = self.open_doc.as_ref() else {
+            return false;
+        };
+        let Some(client) = self.clients.get(&doc.kind) else {
+            return false;
+        };
+        if !client.initialized || !doc.sent_open {
+            return false;
+        }
+        let req_id = client.request_signature_help(
+            &doc.uri,
+            LspPosition {
+                line: line as u32,
+                character: utf16_col,
+            },
+        );
+        self.pending_signature_help = Some((req_id, line, char_col));
+        true
+    }
+
+    /// Indica si hay un cliente LSP listo para el documento actual.
+    pub fn is_open_doc_ready(&self) -> bool {
+        self.open_doc.as_ref().is_some_and(|doc| {
+            doc.sent_open
+                && self
+                    .clients
+                    .get(&doc.kind)
+                    .is_some_and(|c| c.initialized)
+        })
+    }
+
+    /// Cierra popups flotantes de autocompletado, hover, code actions, signature help y rename.
     pub fn dismiss_popups(&mut self) {
         self.completion = None;
         self.hover = None;
+        self.code_actions = None;
+        self.signature_help = None;
+        self.rename_prompt = None;
         self.pending_completion = None;
         self.pending_hover = None;
+        self.pending_code_action = None;
+        self.pending_signature_help = None;
     }
 
     /// Actualiza el filtro del popup de autocompletado si el cursor sigue en la misma línea.
@@ -891,6 +1095,7 @@ impl LspManager {
                     pid,
                     server_name,
                     trigger_chars,
+                    signature_trigger_chars,
                 } => {
                     if let Some(client) = self.clients.get_mut(&kind) {
                         if client.pid != pid {
@@ -900,6 +1105,9 @@ impl LspManager {
                         client.server_name = server_name;
                         if !trigger_chars.is_empty() {
                             client.trigger_chars = trigger_chars;
+                        }
+                        if !signature_trigger_chars.is_empty() {
+                            client.signature_trigger_chars = signature_trigger_chars;
                         }
                         client.send_initialized();
 
@@ -971,6 +1179,79 @@ impl LspManager {
                         } else {
                             actions.push(LspAction::Notice("LSP: definición no encontrada".into()));
                         }
+                    }
+                }
+                LspIncoming::CodeActions {
+                    request_id,
+                    actions: found_actions,
+                } => {
+                    if let Some((expected_id, line, col)) = self.pending_code_action
+                        && expected_id == request_id
+                    {
+                        self.pending_code_action = None;
+                        if found_actions.is_empty() {
+                            self.code_actions = None;
+                            actions.push(LspAction::Notice(
+                                "LSP: sin acciones rápidas disponibles aquí".into(),
+                            ));
+                        } else {
+                            self.code_actions = Some(CodeActionPopup {
+                                actions: found_actions,
+                                selected: 0,
+                                anchor_line: line,
+                                anchor_col: col,
+                            });
+                        }
+                        actions.push(LspAction::Redraw);
+                    }
+                }
+                LspIncoming::Rename {
+                    request_id,
+                    edit,
+                    error,
+                } => {
+                    if let Some((expected_id, new_name)) = self.pending_rename.take() {
+                        if expected_id == request_id {
+                            if let Some(err) = error {
+                                actions.push(LspAction::Notice(format!("Rename LSP: {err}")));
+                            } else if edit.is_empty() {
+                                actions.push(LspAction::Notice(
+                                    "LSP: no se pudo renombrar este símbolo".into(),
+                                ));
+                            } else {
+                                actions.push(LspAction::ApplyWorkspaceEdit {
+                                    edit,
+                                    label: format!("Renombrado a `{new_name}`"),
+                                });
+                            }
+                        } else {
+                            self.pending_rename = Some((expected_id, new_name));
+                        }
+                    }
+                }
+                LspIncoming::Formatting { request_id, edits } => {
+                    if let Some((expected_id, save_after)) = self.pending_formatting
+                        && expected_id == request_id
+                    {
+                        self.pending_formatting = None;
+                        actions.push(LspAction::ApplyFormatting { edits, save_after });
+                    }
+                }
+                LspIncoming::SignatureHelp { request_id, help } => {
+                    if let Some((expected_id, line, col)) = self.pending_signature_help
+                        && expected_id == request_id
+                    {
+                        self.pending_signature_help = None;
+                        if let Some(h) = help {
+                            self.signature_help = Some(SignatureHelpPopup {
+                                help: h,
+                                anchor_line: line,
+                                anchor_col: col,
+                            });
+                        } else {
+                            self.signature_help = None;
+                        }
+                        actions.push(LspAction::Redraw);
                     }
                 }
                 LspIncoming::Exited { kind, pid, reason } => {

@@ -1,3 +1,4 @@
+
 //! Subsistema POSIX PTY nativo para Linux (`pty`).
 //!
 //! Crea un pseudo-terminal real mediante `posix_openpt` + `grantpt` + `unlockpt` + `ptsname_r`,
@@ -9,8 +10,9 @@ use std::ffi::CStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -44,13 +46,74 @@ impl Drop for PtyProcess {
     }
 }
 
-/// Detecta el shell preferido del usuario (`$SHELL` o fallbacks estándar en Linux).
-pub fn detect_shell() -> String {
-    if let Ok(sh) = env::var("SHELL") {
-        if !sh.trim().is_empty() && Path::new(&sh).exists() {
-            return sh;
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+/// Resuelve un nombre de shell (`"fish"`, `"bash"`) o ruta absoluta (`"/usr/bin/fish"`).
+pub fn resolve_shell_candidate(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let direct = Path::new(trimmed);
+    if trimmed.contains('/') {
+        return is_executable_file(direct).then(|| trimmed.to_string());
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(trimmed);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
     }
+
+    for dir in ["/usr/bin", "/usr/local/bin", "/bin", "/opt/homebrew/bin"] {
+        let candidate = Path::new(dir).join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+
+    None
+}
+
+/// Detecta el shell principal a lanzar en la terminal PTY integrada.
+///
+/// Prioridad:
+/// 1. Override explícito (`--shell <shell>`).
+/// 2. Variable de entorno `FRAGUA_SHELL`.
+/// 3. `fish` si está instalado en el sistema (shell principal preferido).
+/// 4. Variable de entorno `$SHELL`.
+/// 5. Fallbacks estándar de Linux (`zsh`, `bash`, `sh`).
+pub fn detect_shell(preferred: Option<&str>) -> String {
+    if let Some(spec) = preferred
+        && let Some(resolved) = resolve_shell_candidate(spec)
+    {
+        return resolved;
+    }
+
+    if let Ok(sh) = env::var("FRAGUA_SHELL")
+        && let Some(resolved) = resolve_shell_candidate(&sh)
+    {
+        return resolved;
+    }
+
+    if let Some(fish) = resolve_shell_candidate("fish") {
+        return fish;
+    }
+
+    if let Ok(sh) = env::var("SHELL")
+        && let Some(resolved) = resolve_shell_candidate(&sh)
+    {
+        return resolved;
+    }
+
     for candidate in [
         "/usr/bin/zsh",
         "/bin/zsh",
@@ -58,11 +121,58 @@ pub fn detect_shell() -> String {
         "/bin/bash",
         "/bin/sh",
     ] {
-        if Path::new(candidate).exists() {
+        if is_executable_file(Path::new(candidate)) {
             return candidate.to_string();
         }
     }
+
     "/bin/sh".to_string()
+}
+
+/// Devuelve la lista deduplicada de shells instalados disponibles para alternar desde la UI.
+pub fn detect_available_shells(active: &str) -> Vec<String> {
+    let mut shells: Vec<String> = Vec::new();
+    let mut seen_names: Vec<String> = Vec::new();
+
+    let mut push_unique = |path_str: String| {
+        let canonical = std::fs::canonicalize(&path_str).unwrap_or_else(|_| PathBuf::from(&path_str));
+        let name = Path::new(&path_str)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path_str)
+            .to_ascii_lowercase();
+        if shells
+            .iter()
+            .any(|existing| std::fs::canonicalize(existing).unwrap_or_else(|_| PathBuf::from(existing)) == canonical)
+            || seen_names.contains(&name)
+        {
+            return;
+        }
+        seen_names.push(name);
+        shells.push(path_str);
+    };
+
+    if is_executable_file(Path::new(active)) {
+        push_unique(active.to_string());
+    }
+    if let Some(fish) = resolve_shell_candidate("fish") {
+        push_unique(fish);
+    }
+    if let Ok(sh) = env::var("SHELL")
+        && let Some(resolved) = resolve_shell_candidate(&sh)
+    {
+        push_unique(resolved);
+    }
+    for name in ["zsh", "bash", "sh"] {
+        if let Some(resolved) = resolve_shell_candidate(name) {
+            push_unique(resolved);
+        }
+    }
+
+    if shells.is_empty() {
+        shells.push("/bin/sh".to_string());
+    }
+    shells
 }
 
 /// Actualiza las dimensiones de un descriptor PTY mediante `ioctl(TIOCSWINSZ)`.
@@ -137,6 +247,7 @@ pub fn spawn_pty(
 
         let mut cmd = Command::new(shell_path);
         cmd.current_dir(cwd)
+            .env("SHELL", shell_path)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("FRAGUA_TERMINAL", "1")
@@ -199,5 +310,29 @@ pub fn spawn_pty(
             child,
             rx,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_explicit_override_and_detects_fish_when_installed() {
+        let explicit = detect_shell(Some("/bin/sh"));
+        assert_eq!(explicit, "/bin/sh");
+
+        if resolve_shell_candidate("fish").is_some() && env::var("FRAGUA_SHELL").is_err() {
+            let detected = detect_shell(None);
+            let name = Path::new(&detected)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            assert_eq!(name, "fish");
+        }
+
+        let shells = detect_available_shells("/bin/sh");
+        assert!(!shells.is_empty());
+        assert_eq!(shells[0], "/bin/sh");
     }
 }

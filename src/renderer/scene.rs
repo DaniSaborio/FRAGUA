@@ -10,12 +10,13 @@
 //! - [`push_finder_overlay`]: Modal flotante `Ctrl+P`.
 
 use crate::diagnostics::{diagnostic_counts, diagnostic_on_line};
-use crate::editor::EditorState;
+use crate::editor::{EditorState, WrappedRow};
 use crate::input::FocusTarget;
 use crate::lsp::client::LspServerKind;
 use crate::lsp::protocol::{LspSeverity, utf16_col_to_char_col};
 use crate::lsp::{
-    CompletionPopup, HoverPopup, LspManager, LspServerModal, LspServerRowState, LspStatusState,
+    CodeActionPopup, CompletionPopup, HoverPopup, LspManager, LspServerModal, LspServerRowState,
+    LspStatusState, RenamePrompt, SignatureHelpPopup,
 };
 use crate::renderer::rects::RectRenderer;
 use crate::renderer::text::TextLayer;
@@ -23,7 +24,7 @@ use crate::renderer::text::helpers::visual_col_for_char_col;
 use crate::terminal::{TerminalState, resolve_cell_colors};
 use crate::ui::layout::{FINDER_HEADER_H, LSP_MODAL_HEADER_H, SIDEBAR_HEADER_H, TERM_HEADER_H};
 use crate::ui::{EditorLayout, Rect, Rgba8, Theme};
-use crate::workspace::{FuzzyFinder, WorkspaceExplorer};
+use crate::workspace::{FuzzyFinder, GlobalSearch, WorkspaceExplorer};
 
 /// Máximo de filas visibles simultáneamente en el popup de autocompletado LSP.
 pub const LSP_COMPLETION_MAX_ROWS: usize = 8;
@@ -45,15 +46,20 @@ pub fn build_editor_scene(
     theme: &Theme,
     focus: FocusTarget,
     hover_pos: (f32, f32),
+    ctrl_held: bool,
     editor: &EditorState,
     terminal: &TerminalState,
     explorer: &WorkspaceExplorer,
     finder: Option<&FuzzyFinder>,
+    global_search: Option<&GlobalSearch>,
     lsp: &LspManager,
     lsp_modal: Option<&LspServerModal>,
 ) -> (u32, u32) {
     rects.clear();
-    let modal_open = finder.is_some() || lsp_modal.is_some();
+    let modal_open = finder.is_some()
+        || global_search.is_some()
+        || lsp_modal.is_some()
+        || lsp.rename_prompt.is_some();
     let allow_hover = !modal_open;
 
     push_top_search_bar(rects, layout, theme, hover_pos, allow_hover, editor);
@@ -69,7 +75,18 @@ pub fn build_editor_scene(
         editor,
         !modal_open,
     );
-    push_terminal_wing(rects, text, layout, theme, focus, hover_pos, allow_hover, terminal);
+    push_terminal_wing(
+        rects,
+        text,
+        layout,
+        theme,
+        focus,
+        hover_pos,
+        allow_hover,
+        ctrl_held,
+        terminal,
+        &explorer.root,
+    );
     push_bottom_bar(
         rects,
         layout,
@@ -86,10 +103,18 @@ pub fn build_editor_scene(
 
     if let Some(f) = finder {
         push_finder_overlay(rects, layout, theme, f);
+    } else if let Some(gs) = global_search {
+        push_global_search_overlay(rects, layout, theme, gs);
     } else if let Some(modal) = lsp_modal {
         push_lsp_manager_overlay(rects, layout, theme, hover_pos, editor, lsp, modal);
+    } else if let Some(rename) = &lsp.rename_prompt {
+        push_rename_overlay(rects, text, layout, theme, editor, rename);
+    } else if let Some(ca) = &lsp.code_actions {
+        push_code_action_overlay(rects, text, layout, theme, editor, ca);
     } else if let Some(popup) = &lsp.completion {
         push_completion_overlay(rects, text, layout, theme, editor, popup);
+    } else if let Some(sig) = &lsp.signature_help {
+        push_signature_overlay(rects, text, layout, theme, editor, sig);
     } else if let Some(hover) = &lsp.hover {
         push_hover_overlay(rects, text, layout, theme, editor, hover);
     }
@@ -152,6 +177,26 @@ fn push_top_search_bar(
 
     let has_matches = !editor.search.matches.is_empty();
     let has_query = search_active || !editor.search.query.is_empty();
+    if editor.search.replace_mode {
+        rects.push_pill(
+            layout.btn_replace_one,
+            has_matches,
+            theme.accent_primary,
+            allow_hover && layout.btn_replace_one.contains(hx, hy),
+            theme,
+            bw,
+            pill_r,
+        );
+        rects.push_pill(
+            layout.btn_replace_all,
+            has_matches,
+            theme.accent_orange,
+            allow_hover && layout.btn_replace_all.contains(hx, hy),
+            theme,
+            bw,
+            pill_r,
+        );
+    }
     rects.push_pill(
         layout.btn_search_prev,
         has_matches,
@@ -408,17 +453,98 @@ fn push_code_editor(
     );
 
     let visible_lines = text.visible_code_lines(layout);
+    let visible_cols = text.visible_code_cols(layout);
     let total_lines = editor.total_lines();
     let start_line = editor.scroll_y.min(total_lines.saturating_sub(1));
-    let end_line = (start_line + visible_lines).min(total_lines);
+    let wrapped_rows: Option<Vec<WrappedRow>> = editor
+        .word_wrap
+        .then(|| editor.visible_wrapped_rows(visible_lines, visible_cols, theme.tab_width));
+    let end_line = if let Some(wrows) = &wrapped_rows {
+        wrows
+            .last()
+            .map(|r| (r.logical_line + 1).min(total_lines))
+            .unwrap_or(start_line)
+    } else {
+        (start_line + visible_lines).min(total_lines)
+    };
     let line_h = text.code_line_height;
     let char_w = text.char_width;
     let (cursor_line, cursor_col) = editor.cursor_line_col();
 
+    // Helper para proyectar un rango horizontal [v0, v1) de `line_idx` en rectángulos de pantalla.
+    let map_line_span_rects = |line_idx: usize, v0: usize, v1: usize| -> Vec<(f32, f32, f32)> {
+        let mut out = Vec::new();
+        if let Some(wrows) = &wrapped_rows {
+            for (screen_r, wr) in wrows.iter().enumerate() {
+                if wr.logical_line != line_idx {
+                    continue;
+                }
+                let seg_end = if wr.is_last_segment {
+                    v1.max(wr.vis_end)
+                } else {
+                    wr.vis_end
+                };
+                let s = v0.max(wr.vis_start);
+                let e = v1.min(seg_end);
+                if e > s {
+                    let x0 = layout.code_area.x + (s - wr.vis_start) as f32 * char_w;
+                    let x1 = (layout.code_area.x + (e - wr.vis_start) as f32 * char_w)
+                        .min(layout.code_area.right());
+                    if x1 > x0 {
+                        let ly = layout.code_area.y + screen_r as f32 * line_h;
+                        out.push((x0, ly, x1 - x0));
+                    }
+                }
+            }
+        } else if line_idx >= start_line && line_idx < end_line && v1 > editor.scroll_x {
+            let x0 = layout.code_area.x + (v0.saturating_sub(editor.scroll_x) as f32) * char_w;
+            let x1 = (layout.code_area.x + (v1.saturating_sub(editor.scroll_x) as f32) * char_w)
+                .min(layout.code_area.right());
+            if x1 > x0 {
+                let ly = layout.code_area.y + ((line_idx - start_line) as f32) * line_h;
+                out.push((x0, ly, x1 - x0));
+            }
+        }
+        out
+    };
+
+    // Helper para proyectar una celda puntual `(line_idx, vis_col)` a `(x, y)`.
+    let map_point_to_xy = |line_idx: usize, vis_col: usize| -> Option<(f32, f32)> {
+        if let Some(wrows) = &wrapped_rows {
+            for (screen_r, wr) in wrows.iter().enumerate() {
+                if wr.logical_line == line_idx
+                    && vis_col >= wr.vis_start
+                    && (vis_col < wr.vis_end || wr.is_last_segment)
+                {
+                    let cx = layout.code_area.x + (vis_col - wr.vis_start) as f32 * char_w;
+                    let cy = layout.code_area.y + screen_r as f32 * line_h;
+                    return (cx < layout.code_area.right()).then_some((cx, cy));
+                }
+            }
+            None
+        } else if line_idx >= start_line && line_idx < end_line && vis_col >= editor.scroll_x {
+            let cx = layout.code_area.x + ((vis_col - editor.scroll_x) as f32) * char_w;
+            let cy = layout.code_area.y + ((line_idx - start_line) as f32) * line_h;
+            (cx < layout.code_area.right()).then_some((cx, cy))
+        } else {
+            None
+        }
+    };
+
     // Resaltado de línea activa
-    if cursor_line >= start_line && cursor_line < end_line {
-        let row = (cursor_line - start_line) as f32;
-        let ly = layout.code_area.y + row * line_h;
+    let active_screen_rows: Vec<usize> = if let Some(wrows) = &wrapped_rows {
+        wrows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, wr)| (wr.logical_line == cursor_line).then_some(i))
+            .collect()
+    } else if cursor_line >= start_line && cursor_line < end_line {
+        vec![cursor_line - start_line]
+    } else {
+        Vec::new()
+    };
+    for (idx, row) in active_screen_rows.iter().enumerate() {
+        let ly = layout.code_area.y + (*row as f32) * line_h;
         rects.push_rect(
             Rect::new(
                 layout.editor_card.x + 6.0 * scale,
@@ -429,20 +555,22 @@ fn push_code_editor(
             theme.active_line_bg,
             3.0 * scale,
         );
-        rects.push_rect(
-            Rect::new(
-                layout.editor_card.x + 6.0 * scale,
-                ly + 2.0 * scale,
-                (2.8 * scale).max(2.0),
-                (line_h - 4.0 * scale).max(4.0),
-            ),
-            if editor_focused {
-                theme.accent_primary
-            } else {
-                theme.text_muted
-            },
-            1.5 * scale,
-        );
+        if idx == 0 {
+            rects.push_rect(
+                Rect::new(
+                    layout.editor_card.x + 6.0 * scale,
+                    ly + 2.0 * scale,
+                    (2.8 * scale).max(2.0),
+                    (line_h - 4.0 * scale).max(4.0),
+                ),
+                if editor_focused {
+                    theme.accent_primary
+                } else {
+                    theme.text_muted
+                },
+                1.5 * scale,
+            );
+        }
     }
 
     // Selección de texto
@@ -467,15 +595,28 @@ fn push_code_editor(
             } else {
                 visual_col_for_char_col(&raw_line, c1, theme.tab_width)
             };
-            if v1 <= editor.scroll_x {
-                continue;
+            for (x0, ly, w) in map_line_span_rects(line_idx, v0, v1) {
+                rects.push_rect(Rect::new(x0, ly, w, line_h), theme.selection_bg, 2.0 * scale);
             }
-            let x0 = layout.code_area.x + (v0.saturating_sub(editor.scroll_x) as f32) * char_w;
-            let x1 = (layout.code_area.x + (v1.saturating_sub(editor.scroll_x) as f32) * char_w)
-                .min(layout.code_area.right());
-            if x1 > x0 {
-                let ly = layout.code_area.y + ((line_idx - start_line) as f32) * line_h;
-                rects.push_rect(Rect::new(x0, ly, x1 - x0, line_h), theme.selection_bg, 2.0 * scale);
+        }
+    }
+
+    // Resaltado de llaves / paréntesis / corchetes emparejados (#8)
+    if let Some((open_idx, close_idx)) = editor.matching_bracket_pair() {
+        for idx in [open_idx, close_idx] {
+            let (b_line, b_col) = editor.char_to_line_col(idx);
+            if b_line >= start_line && b_line < end_line {
+                let raw_line = editor.line_string(b_line);
+                let vis_col = visual_col_for_char_col(&raw_line, b_col, theme.tab_width);
+                if let Some((bx, by)) = map_point_to_xy(b_line, vis_col) {
+                    rects.push_card(
+                        Rect::new(bx, by + 1.0 * scale, char_w.max(6.0), line_h - 2.0 * scale),
+                        theme.accent_cyan.with_alpha(46),
+                        theme.accent_cyan.with_alpha(185),
+                        bw,
+                        1.5 * scale,
+                    );
+                }
             }
         }
     }
@@ -483,8 +624,19 @@ fn push_code_editor(
     // Diagnósticos en vivo (sintaxis tree-sitter + LSP): tinte sutil de línea, marcador en gutter y subrayado
     let diagnostics = &editor.diagnostics;
     if !diagnostics.is_empty() {
-        // Fondo suave en cada línea visible que tenga algún error/aviso
-        for line_idx in start_line..end_line {
+        let diag_screen_rows: Vec<(usize, usize, bool)> = if let Some(wrows) = &wrapped_rows {
+            wrows
+                .iter()
+                .enumerate()
+                .map(|(sr, wr)| (sr, wr.logical_line, wr.wrap_idx == 0))
+                .collect()
+        } else {
+            (start_line..end_line)
+                .map(|l| (l - start_line, l, true))
+                .collect()
+        };
+
+        for &(screen_r, line_idx, is_first) in &diag_screen_rows {
             if let Some(diag) = diagnostic_on_line(diagnostics, line_idx) {
                 let tint = match diag.severity {
                     LspSeverity::Error => Some(theme.accent_red.with_alpha(20)),
@@ -492,7 +644,7 @@ fn push_code_editor(
                     _ => None,
                 };
                 if let Some(bg) = tint {
-                    let ly = layout.code_area.y + ((line_idx - start_line) as f32) * line_h;
+                    let ly = layout.code_area.y + screen_r as f32 * line_h;
                     rects.push_rect(
                         Rect::new(
                             layout.code_area.x - 4.0 * scale,
@@ -502,6 +654,25 @@ fn push_code_editor(
                         ),
                         bg,
                         3.0 * scale,
+                    );
+                }
+                if is_first {
+                    let diag_col = match diag.severity {
+                        LspSeverity::Error => theme.accent_red,
+                        LspSeverity::Warning => theme.accent_yellow,
+                        LspSeverity::Information => theme.accent_cyan,
+                        LspSeverity::Hint => theme.text_muted,
+                    };
+                    let ly = layout.code_area.y + screen_r as f32 * line_h;
+                    rects.push_rect(
+                        Rect::new(
+                            layout.gutter.x + 5.0 * scale,
+                            ly + 3.0 * scale,
+                            (3.0 * scale).max(2.2),
+                            (line_h - 6.0 * scale).max(4.0),
+                        ),
+                        diag_col,
+                        1.5 * scale,
                     );
                 }
             }
@@ -523,23 +694,6 @@ fn push_code_editor(
             let vis_s = d_start_line.max(start_line);
             let vis_e = d_end_line.min(end_line.saturating_sub(1));
             for line_idx in vis_s..=vis_e {
-                let ly = layout.code_area.y + ((line_idx - start_line) as f32) * line_h;
-
-                // Indicador vertical visible en el borde del gutter
-                if line_idx == d_start_line {
-                    rects.push_rect(
-                        Rect::new(
-                            layout.gutter.x + 5.0 * scale,
-                            ly + 3.0 * scale,
-                            (3.0 * scale).max(2.2),
-                            (line_h - 6.0 * scale).max(4.0),
-                        ),
-                        diag_col,
-                        1.5 * scale,
-                    );
-                }
-
-                // Subrayado bajo el rango de texto con error/aviso
                 let raw_line = editor.line_string(line_idx);
                 let line_chars = raw_line.chars().count();
                 let c0 = if line_idx == d_start_line {
@@ -557,17 +711,10 @@ fn push_code_editor(
                 let v0 = visual_col_for_char_col(&raw_line, c0, theme.tab_width);
                 let v1 = visual_col_for_char_col(&raw_line, c1.min(line_chars), theme.tab_width)
                     .max(v0 + 1);
-                if v1 <= editor.scroll_x {
-                    continue;
-                }
-                let x0 = layout.code_area.x + (v0.saturating_sub(editor.scroll_x) as f32) * char_w;
-                let x1 = (layout.code_area.x
-                    + (v1.saturating_sub(editor.scroll_x) as f32) * char_w)
-                    .min(layout.code_area.right());
-                if x1 > x0 {
-                    let ul_h = (2.4 * scale).max(2.0);
+                let ul_h = (2.4 * scale).max(2.0);
+                for (x0, ly, w) in map_line_span_rects(line_idx, v0, v1) {
                     rects.push_rect(
-                        Rect::new(x0, ly + line_h - ul_h - 1.0 * scale, (x1 - x0).max(char_w), ul_h),
+                        Rect::new(x0, ly + line_h - ul_h - 1.0 * scale, w.max(char_w), ul_h),
                         diag_col.with_alpha(235),
                         1.0 * scale,
                     );
@@ -576,7 +723,7 @@ fn push_code_editor(
         }
     }
 
-    // Coincidencias de búsqueda (`Ctrl+F`)
+    // Coincidencias de búsqueda (`Ctrl+F` / `Ctrl+H`)
     if editor.search.active && !editor.search.matches.is_empty() {
         for (idx, &(m_start, m_end)) in editor.search.matches.iter().enumerate() {
             let (m_line, m_c0) = editor.char_to_line_col(m_start);
@@ -587,20 +734,13 @@ fn push_code_editor(
             let raw_line = editor.line_string(m_line);
             let v0 = visual_col_for_char_col(&raw_line, m_c0, theme.tab_width);
             let v1 = visual_col_for_char_col(&raw_line, m_c1, theme.tab_width);
-            if v1 <= editor.scroll_x {
-                continue;
-            }
-            let x0 = layout.code_area.x + (v0.saturating_sub(editor.scroll_x) as f32) * char_w;
-            let x1 = (layout.code_area.x + (v1.saturating_sub(editor.scroll_x) as f32) * char_w)
-                .min(layout.code_area.right());
-            if x1 > x0 {
-                let ly = layout.code_area.y + ((m_line - start_line) as f32) * line_h;
-                let col = if idx == editor.search.current {
-                    theme.search_current_bg
-                } else {
-                    theme.search_match_bg
-                };
-                rects.push_rect(Rect::new(x0, ly, x1 - x0, line_h), col, 2.0 * scale);
+            let col = if idx == editor.search.current {
+                theme.search_current_bg
+            } else {
+                theme.search_match_bg
+            };
+            for (x0, ly, w) in map_line_span_rects(m_line, v0, v1) {
+                rects.push_rect(Rect::new(x0, ly, w, line_h), col, 2.0 * scale);
             }
         }
     }
@@ -624,29 +764,20 @@ fn push_code_editor(
     }
 
     // Cursor GPU del editor
-    if editor_focused
-        && !editor.search.active
-        && finder_closed
-        && cursor_line >= start_line
-        && cursor_line < end_line
-    {
+    if editor_focused && !editor.search.active && finder_closed {
         let raw_line = editor.line_string(cursor_line);
         let vis_col = visual_col_for_char_col(&raw_line, cursor_col, theme.tab_width);
-        if vis_col >= editor.scroll_x {
-            let cx = layout.code_area.x + ((vis_col - editor.scroll_x) as f32) * char_w;
-            if cx < layout.code_area.right() {
-                let cy = layout.code_area.y + ((cursor_line - start_line) as f32) * line_h;
-                rects.push_rect(
-                    Rect::new(
-                        cx,
-                        cy + 1.0 * scale,
-                        (2.4 * scale).max(2.0),
-                        line_h - 2.0 * scale,
-                    ),
-                    theme.accent_orange,
-                    0.0,
-                );
-            }
+        if let Some((cx, cy)) = map_point_to_xy(cursor_line, vis_col) {
+            rects.push_rect(
+                Rect::new(
+                    cx,
+                    cy + 1.0 * scale,
+                    (2.4 * scale).max(2.0),
+                    line_h - 2.0 * scale,
+                ),
+                theme.accent_orange,
+                0.0,
+            );
         }
     }
 
@@ -718,7 +849,9 @@ fn push_terminal_wing(
     focus: FocusTarget,
     hover_pos: (f32, f32),
     allow_hover: bool,
+    ctrl_held: bool,
     terminal: &TerminalState,
+    workspace_root: &std::path::Path,
 ) {
     let scale = layout.scale;
     let pill_r = 0.0;
@@ -766,6 +899,18 @@ fn push_terminal_wing(
             0.0,
         );
 
+        if terminal.can_switch_shell() && layout.btn_switch_shell.w > 0.0 {
+            rects.push_pill(
+                layout.btn_switch_shell,
+                false,
+                theme.accent_primary,
+                allow_hover && layout.btn_switch_shell.contains(hx, hy),
+                theme,
+                bw,
+                pill_r,
+            );
+        }
+
         rects.push_pill(
             layout.btn_clear_term,
             false,
@@ -804,6 +949,40 @@ fn push_terminal_wing(
                     }
                 } else {
                     c += 1;
+                }
+            }
+        }
+
+        // Selección con ratón en la terminal (#13)
+        for r_idx in 0..terminal.rows {
+            if let Some((c0, c1)) = terminal.selected_cols_for_view_row(r_idx) {
+                let ry = layout.terminal_area.y + r_idx as f32 * t_lh;
+                if ry + t_lh > layout.terminal_area.bottom() + 2.0 {
+                    break;
+                }
+                let rx = layout.terminal_area.x + c0 as f32 * t_cw;
+                let rw = ((c1 - c0) as f32 * t_cw).min(layout.terminal_area.right() - rx);
+                if rw > 0.0 {
+                    rects.push_rect(Rect::new(rx, ry, rw, t_lh), theme.selection_bg, 1.5 * scale);
+                }
+            }
+        }
+
+        // Subrayado de enlace clicable al mantener `Ctrl` sobre `archivo.rs:linea:col` (#13)
+        if allow_hover && ctrl_held && layout.terminal_area.contains(hx, hy) {
+            let hover_row = ((hy - layout.terminal_area.y) / t_lh.max(1.0)).floor() as usize;
+            let hover_col = ((hx - layout.terminal_area.x) / t_cw.max(1.0)).floor() as usize;
+            if let Some(link) = terminal.link_at(hover_row, hover_col, workspace_root) {
+                let ry = layout.terminal_area.y + hover_row as f32 * t_lh;
+                let rx = layout.terminal_area.x + link.start_col as f32 * t_cw;
+                let rw = ((link.end_col - link.start_col) as f32 * t_cw)
+                    .min(layout.terminal_area.right() - rx);
+                if rw > 0.0 && ry + t_lh <= layout.terminal_area.bottom() + 2.0 {
+                    rects.push_rect(
+                        Rect::new(rx, ry + t_lh - (2.0 * scale).max(1.6), rw, (1.8 * scale).max(1.5)),
+                        theme.accent_cyan,
+                        0.0,
+                    );
                 }
             }
         }
@@ -1261,6 +1440,306 @@ fn push_hover_overlay(
         ),
         theme.accent_cyan,
         theme.accent_primary,
+        false,
+        0.0,
+    );
+}
+
+/// 6B. Overlay flotante para la búsqueda global en proyecto (`Ctrl+Shift+F`).
+fn push_global_search_overlay(
+    rects: &mut RectRenderer,
+    layout: &EditorLayout,
+    theme: &Theme,
+    gs: &GlobalSearch,
+) {
+    let scale = layout.scale;
+    let bw = (1.0 * scale).max(1.0);
+
+    rects.push_rect(layout.window, theme.modal_scrim, 0.0);
+    let modal = layout.finder_modal;
+    rects.push_card(modal, theme.bg_elevated, theme.accent_cyan, bw, 0.0);
+
+    let header_h = (FINDER_HEADER_H * scale).round();
+    rects.push_gradient_rect(
+        Rect::new(
+            modal.x + bw,
+            modal.y + bw,
+            (modal.w - bw * 2.0).max(16.0),
+            (2.0 * scale).max(1.5),
+        ),
+        theme.accent_cyan,
+        theme.accent_primary,
+        false,
+        0.0,
+    );
+    rects.push_rect(
+        Rect::new(
+            modal.x + 10.0 * scale,
+            modal.y + header_h,
+            modal.w - 20.0 * scale,
+            bw,
+        ),
+        theme.border,
+        0.0,
+    );
+
+    let row_h = (theme.ui_line_height * scale).round().max(1.0);
+    let list_top = modal.y + ((FINDER_HEADER_H + 6.0) * scale).round();
+    let list_h = (modal.h - (FINDER_HEADER_H + 14.0) * scale).max(20.0);
+    let max_items = ((list_h / row_h).floor() as usize).max(1);
+    if !gs.matches.is_empty() {
+        let sel_offset = gs.visible_selected_offset(max_items);
+        let sel_y = list_top + sel_offset as f32 * row_h;
+        if sel_y + row_h <= modal.bottom() - 4.0 * scale {
+            let sel_rect = Rect::new(modal.x + 8.0 * scale, sel_y, modal.w - 16.0 * scale, row_h);
+            rects.push_card(
+                sel_rect,
+                theme.bg_panel,
+                theme.accent_cyan.with_alpha(130),
+                bw,
+                0.0,
+            );
+            rects.push_rect(
+                Rect::new(
+                    sel_rect.x + 2.0 * scale,
+                    sel_y + 3.0 * scale,
+                    (3.0 * scale).max(2.0),
+                    (row_h - 6.0 * scale).max(4.0),
+                ),
+                theme.accent_cyan,
+                0.0,
+            );
+        }
+    }
+}
+
+/// Rectángulo flotante para el menú de acciones rápidas LSP (`Ctrl+.`).
+pub fn code_action_popup_rect(
+    layout: &EditorLayout,
+    text: &TextLayer,
+    theme: &Theme,
+    editor: &EditorState,
+    popup: &CodeActionPopup,
+) -> Option<Rect> {
+    if popup.actions.is_empty() {
+        return None;
+    }
+    let scale = layout.scale;
+    let row_offset = popup.anchor_line.checked_sub(editor.scroll_y)?;
+    let raw_line = editor.line_string(popup.anchor_line);
+    let vis_col = visual_col_for_char_col(&raw_line, popup.anchor_col, theme.tab_width);
+
+    let row_h = (theme.small_line_height * scale).round().max(1.0);
+    let visible_rows = popup.actions.len().min(LSP_COMPLETION_MAX_ROWS);
+    let pad = (8.0 * scale).round();
+    let popup_w = (480.0 * scale).min(layout.window.w - 24.0 * scale).max(240.0);
+    let popup_h = pad * 2.0 + (visible_rows + 1) as f32 * row_h;
+
+    let anchor_x = layout.code_area.x
+        + (vis_col.saturating_sub(editor.scroll_x) as f32) * text.char_width;
+    let cursor_y = layout.code_area.y + row_offset as f32 * text.code_line_height;
+
+    let x = anchor_x
+        .clamp(
+            layout.code_area.x,
+            (layout.window.right() - popup_w - 12.0 * scale).max(layout.code_area.x),
+        )
+        .round();
+    let below_y = cursor_y + text.code_line_height + 4.0 * scale;
+    let y = if below_y + popup_h <= layout.editor_card.bottom() {
+        below_y
+    } else {
+        (cursor_y - popup_h - 4.0 * scale).max(layout.editor_card.y + 4.0 * scale)
+    }
+    .round();
+
+    Some(Rect::new(x, y, popup_w, popup_h))
+}
+
+fn push_code_action_overlay(
+    rects: &mut RectRenderer,
+    text: &TextLayer,
+    layout: &EditorLayout,
+    theme: &Theme,
+    editor: &EditorState,
+    popup: &CodeActionPopup,
+) {
+    let Some(rect) = code_action_popup_rect(layout, text, theme, editor, popup) else {
+        return;
+    };
+    let scale = layout.scale;
+    let bw = (1.0 * scale).max(1.0);
+    let pad = (8.0 * scale).round();
+    let row_h = (theme.small_line_height * scale).round().max(1.0);
+
+    rects.push_card(rect, theme.bg_elevated, theme.accent_yellow, bw, 0.0);
+    rects.push_gradient_rect(
+        Rect::new(
+            rect.x + bw,
+            rect.y + bw,
+            (rect.w - bw * 2.0).max(12.0),
+            (1.8 * scale).max(1.5),
+        ),
+        theme.accent_yellow,
+        theme.accent_orange,
+        false,
+        0.0,
+    );
+
+    if popup.selected < LSP_COMPLETION_MAX_ROWS {
+        let sel_y = rect.y + pad + (popup.selected + 1) as f32 * row_h;
+        let sel_rect = Rect::new(rect.x + 5.0 * scale, sel_y, rect.w - 10.0 * scale, row_h);
+        rects.push_card(
+            sel_rect,
+            theme.bg_panel,
+            theme.accent_yellow.with_alpha(140),
+            bw,
+            0.0,
+        );
+        rects.push_rect(
+            Rect::new(
+                sel_rect.x + 2.0 * scale,
+                sel_y + 2.0 * scale,
+                (2.5 * scale).max(2.0),
+                (row_h - 4.0 * scale).max(4.0),
+            ),
+            theme.accent_yellow,
+            0.0,
+        );
+    }
+}
+
+/// Rectángulo flotante para Signature Help (`textDocument/signatureHelp`).
+pub fn signature_popup_rect(
+    layout: &EditorLayout,
+    text: &TextLayer,
+    theme: &Theme,
+    editor: &EditorState,
+    sig: &SignatureHelpPopup,
+) -> Option<Rect> {
+    let scale = layout.scale;
+    let row_offset = sig.anchor_line.checked_sub(editor.scroll_y)?;
+    let raw_line = editor.line_string(sig.anchor_line);
+    let vis_col = visual_col_for_char_col(&raw_line, sig.anchor_col, theme.tab_width);
+
+    let row_h = (theme.small_line_height * scale).round().max(1.0);
+    let pad = (9.0 * scale).round();
+    let line_count = if sig.help.doc.is_some() { 2 } else { 1 };
+    let max_chars = sig
+        .help
+        .label
+        .chars()
+        .count()
+        .max(sig.help.doc.as_ref().map_or(0, |d| d.chars().count()))
+        .clamp(24, 78);
+    let est_w = (max_chars as f32 * (theme.small_font_size * 0.64 * scale) + pad * 2.4).round();
+    let popup_w = est_w
+        .clamp(240.0 * scale, (660.0 * scale).min(layout.window.w - 24.0 * scale));
+    let popup_h = (pad * 2.0 + line_count as f32 * row_h).round();
+
+    let anchor_x = layout.code_area.x
+        + (vis_col.saturating_sub(editor.scroll_x) as f32) * text.char_width;
+    let cursor_y = layout.code_area.y + row_offset as f32 * text.code_line_height;
+
+    let x = anchor_x
+        .clamp(
+            layout.code_area.x,
+            (layout.window.right() - popup_w - 12.0 * scale).max(layout.code_area.x),
+        )
+        .round();
+    let above_y = cursor_y - popup_h - 6.0 * scale;
+    let y = if above_y >= layout.editor_card.y + 4.0 * scale {
+        above_y
+    } else {
+        (cursor_y + text.code_line_height + 4.0 * scale)
+            .min((layout.editor_card.bottom() - popup_h).max(layout.editor_card.y + 4.0 * scale))
+    }
+    .round();
+
+    Some(Rect::new(x, y, popup_w, popup_h))
+}
+
+fn push_signature_overlay(
+    rects: &mut RectRenderer,
+    text: &TextLayer,
+    layout: &EditorLayout,
+    theme: &Theme,
+    editor: &EditorState,
+    sig: &SignatureHelpPopup,
+) {
+    let Some(rect) = signature_popup_rect(layout, text, theme, editor, sig) else {
+        return;
+    };
+    let scale = layout.scale;
+    let bw = (1.0 * scale).max(1.0);
+    rects.push_card(rect, theme.bg_elevated, theme.accent_primary.with_alpha(180), bw, 0.0);
+    rects.push_gradient_rect(
+        Rect::new(
+            rect.x + bw,
+            rect.y + bw,
+            (rect.w - bw * 2.0).max(12.0),
+            (1.8 * scale).max(1.5),
+        ),
+        theme.accent_primary,
+        theme.accent_cyan,
+        false,
+        0.0,
+    );
+}
+
+/// Rectángulo flotante para el diálogo compacto de renombrado de símbolo (`F2`).
+pub fn rename_prompt_rect(
+    layout: &EditorLayout,
+    text: &TextLayer,
+    theme: &Theme,
+    editor: &EditorState,
+    rename: &RenamePrompt,
+) -> Rect {
+    let scale = layout.scale;
+    let popup_w = (420.0 * scale).min(layout.window.w - 32.0 * scale).max(240.0);
+    let popup_h = (56.0 * scale).round();
+    let row_offset = rename.line.saturating_sub(editor.scroll_y);
+    let raw_line = editor.line_string(rename.line);
+    let vis_col = visual_col_for_char_col(&raw_line, editor.cursor_line_col().1, theme.tab_width);
+
+    let anchor_x = layout.code_area.x
+        + (vis_col.saturating_sub(editor.scroll_x) as f32) * text.char_width;
+    let cursor_y = layout.code_area.y + row_offset as f32 * text.code_line_height;
+
+    let x = anchor_x
+        .clamp(
+            layout.code_area.x,
+            (layout.window.right() - popup_w - 16.0 * scale).max(layout.code_area.x),
+        )
+        .round();
+    let y = (cursor_y + text.code_line_height + 6.0 * scale)
+        .min((layout.editor_card.bottom() - popup_h - 8.0 * scale).max(layout.editor_card.y + 8.0 * scale))
+        .round();
+
+    Rect::new(x, y, popup_w, popup_h)
+}
+
+fn push_rename_overlay(
+    rects: &mut RectRenderer,
+    text: &TextLayer,
+    layout: &EditorLayout,
+    theme: &Theme,
+    editor: &EditorState,
+    rename: &RenamePrompt,
+) {
+    let rect = rename_prompt_rect(layout, text, theme, editor, rename);
+    let scale = layout.scale;
+    let bw = (1.4 * scale).max(1.2);
+    rects.push_card(rect, theme.bg_elevated, theme.accent_orange, bw, 0.0);
+    rects.push_gradient_rect(
+        Rect::new(
+            rect.x + bw,
+            rect.y + bw,
+            (rect.w - bw * 2.0).max(12.0),
+            (2.0 * scale).max(1.5),
+        ),
+        theme.accent_orange,
+        theme.accent_yellow,
         false,
         0.0,
     );

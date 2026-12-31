@@ -15,7 +15,7 @@ use crate::input::{FocusTarget, InputOutcome};
 use crate::lsp::{LspManager, LspServerModal};
 use crate::terminal::TerminalState;
 use crate::ui::Theme;
-use crate::workspace::FuzzyFinder;
+use crate::workspace::{FuzzyFinder, GlobalSearch};
 
 /// Procesa un evento de teclado en la vista del editor y devuelve la acción requerida.
 #[allow(clippy::too_many_arguments)]
@@ -26,6 +26,7 @@ pub fn handle_editor_key_event(
     editor: &mut EditorState,
     terminal: &mut TerminalState,
     finder: &mut Option<FuzzyFinder>,
+    global_search: &mut Option<GlobalSearch>,
     lsp: &mut LspManager,
     lsp_modal: &mut Option<LspServerModal>,
     visible_lines: usize,
@@ -45,9 +46,57 @@ pub fn handle_editor_key_event(
         return handle_finder_keys(event, ctrl, alt, f);
     }
 
+    // ─── 1A. Buscador Global en Proyecto (Ctrl+Shift+F) ──────────────────────
+    if let Some(gs) = global_search.as_mut() {
+        return handle_global_search_keys(event, ctrl, alt, gs, || editor.clipboard_text());
+    }
+
     // ─── 1B. Gestor de Servidores LSP (Ctrl+L) ───────────────────────────────
     if let Some(modal) = lsp_modal.as_mut() {
         return handle_lsp_modal_keys(event, ctrl, alt, modal, || editor.clipboard_text());
+    }
+
+    // ─── 1C. Diálogo compacto de Rename LSP (F2) ─────────────────────────────
+    if let Some(rename) = lsp.rename_prompt.as_mut() {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                lsp.rename_prompt = None;
+                return InputOutcome::Redraw;
+            }
+            Key::Named(NamedKey::Enter) => return InputOutcome::LspSubmitRename,
+            Key::Named(NamedKey::Backspace) => {
+                rename.input.pop();
+                return InputOutcome::Redraw;
+            }
+            Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("v") => {
+                if let Some(txt) = editor.clipboard_text() {
+                    for ch in txt.chars() {
+                        if !ch.is_control() {
+                            rename.input.push(ch);
+                        }
+                    }
+                    return InputOutcome::Redraw;
+                }
+                return InputOutcome::Ignored;
+            }
+            _ => {
+                if !ctrl && !alt
+                    && let Some(txt) = &event.text
+                {
+                    let mut added = false;
+                    for ch in txt.chars() {
+                        if !ch.is_control() {
+                            rename.input.push(ch);
+                            added = true;
+                        }
+                    }
+                    if added {
+                        return InputOutcome::Redraw;
+                    }
+                }
+            }
+        }
+        return InputOutcome::Ignored;
     }
 
     // ─── 2. Atajos Globales (funcionan desde Editor o Terminal) ──────────────
@@ -114,6 +163,7 @@ pub fn handle_editor_key_event(
                         editor.show_sidebar = !editor.show_sidebar;
                         return InputOutcome::LayoutChanged;
                     }
+                    "f" => return InputOutcome::OpenGlobalSearch,
                     "p" => return InputOutcome::OpenFinder,
                     "o" => return InputOutcome::OpenWelcome,
                     "l" => return InputOutcome::LspRestart,
@@ -126,28 +176,55 @@ pub fn handle_editor_key_event(
 
     // ─── 3. Terminal Integrada ───────────────────────────────────────────────
     if *focus == FocusTarget::Terminal {
-        if ctrl && shift && !alt {
-            if let Key::Character(c) = &event.logical_key {
-                if c.eq_ignore_ascii_case("v") {
-                    if let Some(txt) = editor.clipboard_text() {
-                        terminal.paste_text(&txt);
-                        return InputOutcome::Redraw;
-                    }
-                    return InputOutcome::Ignored;
+        if ctrl && shift && !alt
+            && let Key::Character(c) = &event.logical_key
+        {
+            if c.eq_ignore_ascii_case("c") {
+                return InputOutcome::TerminalCopySelection;
+            }
+            if c.eq_ignore_ascii_case("v") {
+                if let Some(txt) = editor.clipboard_text() {
+                    terminal.clear_selection();
+                    terminal.paste_text(&txt);
+                    return InputOutcome::Redraw;
                 }
+                return InputOutcome::Ignored;
             }
         }
 
         if terminal.handle_key_event(event, modifiers) {
+            terminal.clear_selection();
             return InputOutcome::Redraw;
         }
         return InputOutcome::Ignored;
     }
 
-    // ─── 4. Barra Superior de Búsqueda de Código (Ctrl+F) ────────────────────
+    // ─── 4. Barra Superior de Búsqueda y Reemplazo (Ctrl+F / Ctrl+H) ─────────
     if editor.search.active {
         lsp.dismiss_popups();
         return handle_search_keys(event, ctrl, shift, alt, editor, visible_lines, visible_cols);
+    }
+
+    // ─── 4A. Navegación en Popup Flotante de Acciones Rápidas LSP (Ctrl+.) ───
+    if let Some(ca) = lsp.code_actions.as_mut() {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                lsp.code_actions = None;
+                return InputOutcome::Redraw;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                ca.move_up();
+                return InputOutcome::Redraw;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                ca.move_down();
+                return InputOutcome::Redraw;
+            }
+            Key::Named(NamedKey::Enter) => return InputOutcome::LspAcceptCodeAction,
+            _ => {
+                lsp.code_actions = None;
+            }
+        }
     }
 
     // ─── 4B. Navegación en Popup Flotante de Autocompletado LSP ──────────────
@@ -184,12 +261,30 @@ pub fn handle_editor_key_event(
     }
 
     // ─── 5. Atajos LSP y Edición Normal de Código ────────────────────────────
-    if alt && !ctrl && !shift && matches!(&event.logical_key, Key::Named(NamedKey::Backspace)) {
-        return InputOutcome::LspJumpBack;
+    if alt && !ctrl {
+        if !shift && matches!(&event.logical_key, Key::Named(NamedKey::Backspace)) {
+            return InputOutcome::LspJumpBack;
+        }
+        if let Key::Character(c) = &event.logical_key {
+            let lower = c.to_ascii_lowercase();
+            if !shift && lower == "z" {
+                editor.toggle_word_wrap();
+                editor.ensure_cursor_visible(visible_lines, visible_cols);
+                return InputOutcome::Redraw;
+            }
+            if shift && lower == "f" {
+                return InputOutcome::LspFormatDocument;
+            }
+            if shift && lower == "s" {
+                editor.toggle_format_on_save();
+                return InputOutcome::Redraw;
+            }
+        }
     }
 
     if !ctrl && !alt {
         match &event.logical_key {
+            Key::Named(NamedKey::F2) => return InputOutcome::LspStartRename,
             Key::Named(NamedKey::F12) => return InputOutcome::LspGotoDefinition,
             Key::Named(NamedKey::F8) => {
                 return if shift {
@@ -204,9 +299,22 @@ pub fn handle_editor_key_event(
 
     if ctrl && !alt {
         match &event.logical_key {
-            Key::Named(NamedKey::Space) => return InputOutcome::LspTriggerCompletion,
+            Key::Named(NamedKey::Space) => {
+                return if shift {
+                    InputOutcome::LspSignatureHelp
+                } else {
+                    InputOutcome::LspTriggerCompletion
+                };
+            }
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                " " => return InputOutcome::LspTriggerCompletion,
+                " " => {
+                    return if shift {
+                        InputOutcome::LspSignatureHelp
+                    } else {
+                        InputOutcome::LspTriggerCompletion
+                    };
+                }
+                "." => return InputOutcome::LspCodeAction,
                 "k" => return InputOutcome::LspHover,
                 "p" => {
                     lsp.dismiss_popups();
@@ -217,10 +325,12 @@ pub fn handle_editor_key_event(
                     editor.open_search();
                     return InputOutcome::Redraw;
                 }
-                "s" => {
-                    editor.save();
-                    return InputOutcome::Saved;
+                "h" => {
+                    lsp.dismiss_popups();
+                    editor.open_replace();
+                    return InputOutcome::Redraw;
                 }
+                "s" => return InputOutcome::SaveRequested,
                 "b" => {
                     editor.show_sidebar = !editor.show_sidebar;
                     return InputOutcome::LayoutChanged;
@@ -271,7 +381,11 @@ pub fn handle_editor_key_event(
 
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => {
-            if lsp.hover.is_some() || lsp.completion.is_some() {
+            if lsp.hover.is_some()
+                || lsp.completion.is_some()
+                || lsp.code_actions.is_some()
+                || lsp.signature_help.is_some()
+            {
                 lsp.dismiss_popups();
                 return InputOutcome::Redraw;
             }
@@ -509,7 +623,81 @@ fn handle_finder_keys(
     InputOutcome::Ignored
 }
 
-/// Procesa las teclas cuando la barra superior de búsqueda `Ctrl+F` está activa.
+/// Procesa las teclas cuando el modal de búsqueda global `Ctrl+Shift+F` está abierto.
+fn handle_global_search_keys<F>(
+    event: &KeyEvent,
+    ctrl: bool,
+    alt: bool,
+    gs: &mut GlobalSearch,
+    mut clipboard_text: F,
+) -> InputOutcome
+where
+    F: FnMut() -> Option<String>,
+{
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => return InputOutcome::CloseGlobalSearch,
+        Key::Named(NamedKey::ArrowUp) => {
+            gs.move_up();
+            return InputOutcome::Redraw;
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            gs.move_down();
+            return InputOutcome::Redraw;
+        }
+        Key::Named(NamedKey::Enter) => {
+            if let Some(m) = gs.selected_match() {
+                return InputOutcome::OpenGlobalSearchMatch {
+                    path: m.path.clone(),
+                    line: m.line,
+                    col: m.col,
+                };
+            }
+            return InputOutcome::CloseGlobalSearch;
+        }
+        Key::Named(NamedKey::Backspace) => {
+            gs.pop_char();
+            return InputOutcome::Redraw;
+        }
+        Key::Character(c) if ctrl && !alt => match c.to_ascii_lowercase().as_str() {
+            "p" | "k" => {
+                gs.move_up();
+                return InputOutcome::Redraw;
+            }
+            "n" | "j" => {
+                gs.move_down();
+                return InputOutcome::Redraw;
+            }
+            "v" => {
+                if let Some(txt) = clipboard_text() {
+                    gs.push_str(&txt);
+                    return InputOutcome::Redraw;
+                }
+                return InputOutcome::Ignored;
+            }
+            _ => return InputOutcome::Ignored,
+        },
+        _ => {
+            if !ctrl
+                && !alt
+                && let Some(txt) = &event.text
+            {
+                let mut added = false;
+                for ch in txt.chars() {
+                    if !ch.is_control() {
+                        gs.push_char(ch);
+                        added = true;
+                    }
+                }
+                if added {
+                    return InputOutcome::Redraw;
+                }
+            }
+        }
+    }
+    InputOutcome::Ignored
+}
+
+/// Procesa las teclas cuando la barra superior de búsqueda/reemplazo (`Ctrl+F` / `Ctrl+H`) está activa.
 fn handle_search_keys(
     event: &KeyEvent,
     ctrl: bool,
@@ -524,8 +712,19 @@ fn handle_search_keys(
             editor.search.close();
             return InputOutcome::Redraw;
         }
+        Key::Named(NamedKey::Tab) => {
+            if editor.search.replace_mode {
+                editor.search.toggle_focus();
+                return InputOutcome::Redraw;
+            }
+            return InputOutcome::Ignored;
+        }
         Key::Named(NamedKey::Enter) => {
-            if shift {
+            if editor.search.replace_mode && (ctrl || alt) {
+                editor.replace_all();
+            } else if editor.search.replace_mode && editor.search.focus_replace {
+                editor.replace_current();
+            } else if shift {
                 editor.search_prev();
             } else {
                 editor.search_next();
@@ -534,40 +733,67 @@ fn handle_search_keys(
             return InputOutcome::Redraw;
         }
         Key::Named(NamedKey::Backspace) => {
-            editor.search_pop_char();
+            if editor.search.replace_mode && editor.search.focus_replace {
+                editor.replace_pop_char();
+            } else {
+                editor.search_pop_char();
+            }
             editor.ensure_cursor_visible(visible_lines, visible_cols);
             return InputOutcome::Redraw;
         }
-        Key::Character(c) if ctrl => match c.to_ascii_lowercase().as_str() {
+        Key::Character(c) if ctrl && !alt => match c.to_ascii_lowercase().as_str() {
             "p" => {
                 editor.search.close();
                 return InputOutcome::OpenFinder;
             }
-            "s" => {
-                editor.save();
-                return InputOutcome::Saved;
+            "s" => return InputOutcome::SaveRequested,
+            "h" => {
+                editor.open_replace();
+                return InputOutcome::Redraw;
             }
             "f" => {
+                editor.search.focus_replace = false;
                 editor.search_next();
                 editor.ensure_cursor_visible(visible_lines, visible_cols);
                 return InputOutcome::Redraw;
             }
+            "v" => {
+                if let Some(txt) = editor.clipboard_text() {
+                    for ch in txt.chars() {
+                        if !ch.is_control() {
+                            if editor.search.replace_mode && editor.search.focus_replace {
+                                editor.replace_push_char(ch);
+                            } else {
+                                editor.search_push_char(ch);
+                            }
+                        }
+                    }
+                    editor.ensure_cursor_visible(visible_lines, visible_cols);
+                    return InputOutcome::Redraw;
+                }
+                return InputOutcome::Ignored;
+            }
             _ => return InputOutcome::Ignored,
         },
         _ => {
-            if !ctrl && !alt {
-                if let Some(txt) = &event.text {
-                    let mut added = false;
-                    for ch in txt.chars() {
-                        if !ch.is_control() {
+            if !ctrl
+                && !alt
+                && let Some(txt) = &event.text
+            {
+                let mut added = false;
+                for ch in txt.chars() {
+                    if !ch.is_control() {
+                        if editor.search.replace_mode && editor.search.focus_replace {
+                            editor.replace_push_char(ch);
+                        } else {
                             editor.search_push_char(ch);
-                            added = true;
                         }
+                        added = true;
                     }
-                    if added {
-                        editor.ensure_cursor_visible(visible_lines, visible_cols);
-                        return InputOutcome::Redraw;
-                    }
+                }
+                if added {
+                    editor.ensure_cursor_visible(visible_lines, visible_cols);
+                    return InputOutcome::Redraw;
                 }
             }
         }

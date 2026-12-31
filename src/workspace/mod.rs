@@ -8,11 +8,13 @@
 
 pub mod explorer;
 pub mod finder;
+pub mod grep;
 
 use std::path::PathBuf;
 
 pub use explorer::WorkspaceExplorer;
 pub use finder::FuzzyFinder;
+pub use grep::GlobalSearch;
 
 /// Entrada descubierta en el workspace (ruta relativa para mostrar + absoluta para abrir).
 #[derive(Debug, Clone)]
@@ -26,6 +28,8 @@ pub struct FileEntry {
 pub enum AppEvent {
     /// El buscador `Ctrl+P` recibió un nuevo lote de archivos o terminó el escaneo.
     FinderUpdated,
+    /// El buscador global `Ctrl+Shift+F` recibió un lote de coincidencias o terminó.
+    GlobalSearchUpdated,
     /// El explorador lateral terminó de listar los archivos del proyecto actual.
     WorkspaceUpdated,
     /// El lector del PTY recibió nueva salida de la terminal integrada.

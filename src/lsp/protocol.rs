@@ -95,6 +95,36 @@ pub struct LspHover {
     pub lines: Vec<String>,
 }
 
+/// Edición multi-archivo devuelta por `textDocument/rename` o `textDocument/codeAction`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LspWorkspaceEdit {
+    pub changes: Vec<(PathBuf, Vec<LspTextEdit>)>,
+}
+
+impl LspWorkspaceEdit {
+    pub fn is_empty(&self) -> bool {
+        self.changes.iter().all(|(_, edits)| edits.is_empty())
+    }
+}
+
+/// Acción rápida (`QuickFix` / `Refactor`) devuelta por `textDocument/codeAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub edit: Option<LspWorkspaceEdit>,
+    pub is_preferred: bool,
+}
+
+/// Información de firma de función devuelta por `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSignatureHelp {
+    pub label: String,
+    pub active_param: Option<usize>,
+    pub params: Vec<String>,
+    pub doc: Option<String>,
+}
+
 // ─── Framing JSON-RPC 2.0 ────────────────────────────────────────────────────
 
 /// Empaqueta un cuerpo JSON con la cabecera estándar `Content-Length` de LSP.
@@ -557,6 +587,188 @@ pub fn parse_definition_locations(result: &Value) -> Vec<LspLocation> {
     out
 }
 
+/// Parsea un `TextEdit` individual `{ range, newText }`.
+fn parse_text_edit(val: &Value) -> Option<LspTextEdit> {
+    let range = val.get("range").and_then(parse_range)?;
+    let new_text = val.get("newText").and_then(Value::as_str)?.to_string();
+    Some(LspTextEdit { range, new_text })
+}
+
+/// Parsea un arreglo de `TextEdit` (usado en `textDocument/formatting`).
+pub fn parse_text_edits(result: &Value) -> Vec<LspTextEdit> {
+    let Some(arr) = result.as_array() else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(parse_text_edit).collect()
+}
+
+fn merge_workspace_edits(
+    out: &mut Vec<(PathBuf, Vec<LspTextEdit>)>,
+    path: PathBuf,
+    mut edits: Vec<LspTextEdit>,
+) {
+    if edits.is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = out.iter_mut().find(|(p, _)| *p == path) {
+        existing.append(&mut edits);
+    } else {
+        out.push((path, edits));
+    }
+}
+
+/// Parsea un `WorkspaceEdit` soportando tanto `changes` como `documentChanges`.
+pub fn parse_workspace_edit(val: &Value) -> LspWorkspaceEdit {
+    let mut out: Vec<(PathBuf, Vec<LspTextEdit>)> = Vec::new();
+    if val.is_null() {
+        return LspWorkspaceEdit { changes: out };
+    }
+
+    if let Some(doc_changes) = val.get("documentChanges").and_then(Value::as_array) {
+        for entry in doc_changes {
+            if let (Some(uri), Some(edits_val)) = (
+                entry
+                    .get("textDocument")
+                    .and_then(|td| td.get("uri"))
+                    .and_then(Value::as_str),
+                entry.get("edits").and_then(Value::as_array),
+            ) && let Some(path) = file_uri_to_path(uri)
+            {
+                let edits: Vec<LspTextEdit> =
+                    edits_val.iter().filter_map(parse_text_edit).collect();
+                merge_workspace_edits(&mut out, path, edits);
+            }
+        }
+    }
+
+    if out.is_empty()
+        && let Some(changes_obj) = val.get("changes").and_then(Value::as_object)
+    {
+        for (uri, edits_val) in changes_obj {
+            if let (Some(path), Some(arr)) = (file_uri_to_path(uri), edits_val.as_array()) {
+                let edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
+                merge_workspace_edits(&mut out, path, edits);
+            }
+        }
+    }
+
+    LspWorkspaceEdit { changes: out }
+}
+
+/// Parsea la respuesta de `textDocument/codeAction` filtrando acciones con `edit` aplicable.
+pub fn parse_code_actions(result: &Value) -> Vec<LspCodeAction> {
+    let Some(arr) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(40) {
+        let Some(title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        if title.trim().is_empty() {
+            continue;
+        }
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let is_preferred = item
+            .get("isPreferred")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let edit = item
+            .get("edit")
+            .map(parse_workspace_edit)
+            .filter(|e| !e.is_empty());
+        if edit.is_some() {
+            out.push(LspCodeAction {
+                title: title.trim().to_string(),
+                kind,
+                edit,
+                is_preferred,
+            });
+        }
+    }
+    out.sort_by_key(|a| !a.is_preferred);
+    out
+}
+
+/// Parsea una respuesta `textDocument/signatureHelp`.
+pub fn parse_signature_help(result: &Value) -> Option<LspSignatureHelp> {
+    if result.is_null() {
+        return None;
+    }
+    let sigs = result.get("signatures")?.as_array()?;
+    if sigs.is_empty() {
+        return None;
+    }
+    let active_sig_idx = result
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let sig = sigs.get(active_sig_idx).or_else(|| sigs.first())?;
+    let label = sig
+        .get("label")
+        .and_then(Value::as_str)?
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if label.is_empty() {
+        return None;
+    }
+
+    let active_param = sig
+        .get("activeParameter")
+        .or_else(|| result.get("activeParameter"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+
+    let mut params = Vec::new();
+    if let Some(p_arr) = sig.get("parameters").and_then(Value::as_array) {
+        for p in p_arr {
+            if let Some(pl) = p.get("label") {
+                if let Some(s) = pl.as_str() {
+                    params.push(s.to_string());
+                } else if let Some(pair) = pl.as_array()
+                    && pair.len() == 2
+                    && let (Some(a), Some(b)) = (pair[0].as_u64(), pair[1].as_u64())
+                {
+                    let start = utf16_col_to_char_col(&label, a as u32);
+                    let end = utf16_col_to_char_col(&label, b as u32);
+                    let slice: String = label
+                        .chars()
+                        .skip(start)
+                        .take(end.saturating_sub(start))
+                        .collect();
+                    params.push(slice);
+                }
+            }
+        }
+    }
+
+    let doc = sig.get("documentation").and_then(|d| {
+        d.as_str()
+            .or_else(|| d.get("value").and_then(Value::as_str))
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("```"))
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+    });
+
+    Some(LspSignatureHelp {
+        label,
+        active_param,
+        params,
+        doc,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +869,42 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].path, PathBuf::from("/tmp/lib.rs"));
         assert_eq!(defs[0].range.start.line, 10);
+
+        let ca_json: Value = serde_json::json!([
+            {
+                "title": "Importar HashMap",
+                "kind": "quickfix",
+                "isPreferred": true,
+                "edit": {
+                    "changes": {
+                        "file:///tmp/main.rs": [{
+                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                            "newText": "use std::collections::HashMap;\n"
+                        }]
+                    }
+                }
+            }
+        ]);
+        let actions = parse_code_actions(&ca_json);
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].is_preferred);
+        assert_eq!(actions[0].edit.as_ref().unwrap().changes.len(), 1);
+
+        let sig_json: Value = serde_json::json!({
+            "activeSignature": 0,
+            "activeParameter": 1,
+            "signatures": [{
+                "label": "fn sumar(a: i32, b: i32) -> i32",
+                "parameters": [
+                    { "label": "a: i32" },
+                    { "label": [17, 23] }
+                ],
+                "documentation": "Suma dos enteros"
+            }]
+        });
+        let sig = parse_signature_help(&sig_json).unwrap();
+        assert_eq!(sig.active_param, Some(1));
+        assert_eq!(sig.params, vec!["a: i32", "b: i32"]);
+        assert_eq!(sig.doc.as_deref(), Some("Suma dos enteros"));
     }
 }
